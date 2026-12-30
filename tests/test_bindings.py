@@ -82,7 +82,15 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(values["kSlotUpdateReport"], 138)
         self.assertEqual(values["kSlotMdGetLength"], 62)
         self.assertEqual(values["kSlotMdGetPhysicalSegment"], 43)
-        self.assertEqual(len(values), 191)
+        self.assertEqual(values["kVtableSlotsIOHIDDevice"], 334)
+        self.assertEqual({key: value for key, value in values.items() if key.startswith("kSlotPad")}, {
+            "kSlotPadTransport": 275, "kSlotPadManufacturer": 276, "kSlotPadProduct": 277,
+            "kSlotPadVendorID": 278, "kSlotPadProductID": 279, "kSlotPadVersion": 280,
+            "kSlotPadUsage": 282, "kSlotPadUsagePage": 283, "kSlotPadDescriptor": 284,
+            "kSlotPadGetReport": 286, "kSlotPadSetReport": 287,
+            "kSlotPadLocation": 296, "kSlotPadInterval": 302,
+        })
+        self.assertEqual(len(values), 205)
         stubs = abi.link_addresses(None)
         self.assertEqual(len(set(stubs.values())), len(stubs))
         for name, (_, real) in abi.PROFILE["private"].items():
