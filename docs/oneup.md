@@ -2,11 +2,21 @@
 
 This experimental driver targets Pectin with macOS build 26B131. Leave the CM5 USB-C controller in host mode. Keep an external mouse, keyboard and a known-good BOOT configuration for testing. A separate boot image lets you remove this change by restoring the previous kernel selection.
 
+## What works
+
+The [hardware-tested revision](https://github.com/paintenzero/pectin-argon-one-up/tree/oneup-v3-tested) is based on [Pectin 2cbd981](https://github.com/Cosmo/pectin/commit/2cbd981df0d40994d20ed23d143f49f13d9c9dc1). A 16 GB CM5 in an Argon ONE UP booted from its internal NVMe SSD. The keyboard fix restored typing. With the native adapter, macOS registered a built-in `AppleMultitouchDevice` for the ONE UP and recognized the 124 × 79 mm sensor. The owner confirmed movement, tapping, physical click and drag, two-finger scrolling, pinch zoom and Mission Control. The fork’s main branch also contains subsequent upstream work.
+
+1. Build from this fork. For an existing installation, use the [runtime build and update guide](runtime.md#updating-an-existing-installation) with the matching graphics bundle. The [installer](../tools/prepare/README.md) can erase an entire drive. There is no need to erase an existing installation to update the driver.
+2. Keep `dtoverlay=dwc2,dr_mode=host` in the `[cm5]` section of `BOOT/config.txt`. The built-in input devices need this controller. Save your old config and kernel before selecting a new one. Unmount BOOT before restarting.
+3. Open **System Settings → Trackpad → Point & Click** and turn on **Tap to click**. Use **Scroll & Zoom** and **More Gestures** for pinch and desktop gestures. No input helper is required.
+
+The Apple profile advertises Force Touch. This pad only reports a mechanical switch. Pressure-sensitive clicks and haptic feedback are unavailable even if those controls appear. Earlier Pectin builds on this laptop encountered a sleep hang and restart timeouts. This input patch does not establish sleep or shutdown reliability. Save work before either operation.
+
 ## How input reaches macOS
 
 The built-in keyboard and trackpad use a hub on the CM5 DWC2 controller. Small interrupt endpoints need buffers addressable below 4 GiB even when HID drivers load late on a 16 GB CM5. [InterruptMemory](../drivers/usb/host/interrupt_memory.hpp) reserves sixteen independent slots in one 4 KiB DMA page. Larger transfers and an exhausted pool use the existing allocator.
 
-[The USB host](../drivers/usb/host/usb_host.cpp) checks low speed, vendor and product 6080:8061, hub port 6, interrupt IN endpoint 82 and an 8-byte packet. Only report 9 enters the contact decoder. The actual USB device keeps its original identity and descriptors. Keyboard events, media keys, the other internal device and unrelated USB ports stay on their normal paths.
+[The USB host](../drivers/usb/host/usb_host.cpp) checks low speed, vendor and product `6080:8061`, hub port 6, interrupt IN endpoint `0x82` and an 8-byte packet. Only report 9 enters the contact decoder. The actual USB device keeps its original identity and descriptors. Keyboard events, media keys, the other internal device and unrelated USB ports stay on their normal paths.
 
 - [Decoder and tracker](../drivers/usb/host/oneup_contacts.hpp) combine hybrid Precision Touchpad packets by scan time. The first carries the count. Contact IDs persist across reordered packets. Lift, contact replacement, palm rejection and coordinate bounds are handled before packing the embedded report. The physical limits from the descriptor are 124 × 79 mm and 1708 × 1088 logical units.
 - [Queue](../drivers/usb/host/oneup_queue.hpp) copies a maximum of 32 small reports. The USB gate never waits for delivery to IOHIDDevice. Pause, close, abort, overflow and lost scans release the current contact state. The worker sleeps without polling while idle. It keeps no input history on disk.
@@ -20,6 +30,23 @@ The physical controller advertises both a mouse and a standard digitizer. On thi
 The goal is to let macOS interpret the contact stream and store user preferences in System Settings. There is no separate gesture daemon, Input Monitoring grant, Accessibility grant or third-party kernel extension. Successful publication alone does not demonstrate that a gesture works.
 
 ## Verification
+
+After touching the pad, run the [read-only status check](../tools/oneup/check_trackpad.sh) on the CM5 as the signed-in user. Run it from the repository root on the main branch. The script reads registry properties and the tap preference. It does not open an input stream or change any settings.
+
+```sh
+tools/oneup/check_trackpad.sh
+```
+
+Exit status 0 confirms the native service and first successful input delivery. Status 2 means no report yet. Touch the built-in pad and retry. Status 1 indicates that a required check failed. If the adapter is missing, verify the selected kernel and CM5 USB host mode. Confirm gestures on the laptop as well.
+
+On a development Mac, run the contact tests without building or booting a kernel.
+
+```sh
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g \
+  -fsanitize=address,undefined -Idrivers/usb/host tests/drivers/usb_oneup_test.cpp \
+  -o "$TMPDIR/oneup-trackpad-test" &&
+"$TMPDIR/oneup-trackpad-test"
+```
 
 Run the USB device and host suite in [run_usb_device_tests.sh](../tests/drivers/run_usb_device_tests.sh) with the kernel objects directory and the Raspberry Pi 5 firmware tree file. Its [trackpad tests](../tests/drivers/usb_oneup_test.cpp) include arbitrary contact sequences, report limits, release ordering, timer wrap, five simultaneous contacts, pressure transitions, queue overflow and the feature directory. The kernel builder checks IOHIDDevice method positions against the selected kernel collection.
 

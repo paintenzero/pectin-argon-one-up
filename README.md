@@ -5,6 +5,8 @@
 
 <p align="center"><b>macOS on a Raspberry Pi.</b><br>The Mac desktop you know, on a computer that fits in your hand.</p>
 
+> **Argon ONE UP fork** · This fork of [Cosmo/pectin](https://github.com/Cosmo/pectin) adds the CM5 laptop’s built-in keyboard and native macOS trackpad support. Tap to click, physical drag, two-finger scrolling, pinch zoom and Mission Control worked on the test laptop. See the [ONE UP guide](docs/oneup.md) for setup, tests and limitations.
+
 <p align="center">
   <a href="#getting-started">Get started</a> ·
   <a href="#tested-boards">Tested boards</a> ·
@@ -142,6 +144,7 @@ System Information on a Pi 5 with 8 GB:
 | --- | --- | --- |
 | **Raspberry Pi 5** | 8 GB | USB SSD or microSD card |
 | **Compute Module 5** on the CM5 IO Board | 4 GB | PCIe NVMe SSD or USB SSD¹ |
+| **Compute Module 5** in the [Argon ONE UP](docs/oneup.md) | 16 GB | Internal NVMe SSD |
 | **Raspberry Pi 500+** | 16 GB | Internal NVMe SSD, SD card in a USB reader or USB SSD |
 
 See [USB startup limitations](docs/apple-usb.md#usb-startup) and the [hardware test results](docs/status.md).

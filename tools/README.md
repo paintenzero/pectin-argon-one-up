@@ -4,6 +4,7 @@ Run the examples from the repository root. The table shows which tools run on th
 
 | Task | Where to start | What it does |
 | --- | --- | --- |
+| Check the Argon ONE UP trackpad | [check_trackpad.sh](oneup/check_trackpad.sh) on the CM5 | Check the native HID driver, sensor dimensions, tap setting and first input delivery. Runs as the signed-in user and reads no input stream. See the [ONE UP guide](../docs/oneup.md). |
 | Prepare an external drive | [pectin-prepare](prepare/README.md) on an Apple silicon Mac | Guide a new installation or build the runtime without writing a drive. |
 | Find, inspect or mount BOOT | [pectin-boot](storage/boot/README.md) on the Pi | List drives or read status without setup. Select a drive or use the current macOS drive. Mounting requires explicit setup. |
 | Adapt Rosetta 2 | [adapt.py](rosetta/adapt.py) on the Mac | The kernel build and the installer use it to prepare [Intel app support](../docs/rosetta.md). |
