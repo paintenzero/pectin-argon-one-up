@@ -12,6 +12,25 @@
       "__ZN13ApplePL031RTC26_sysctlMicrosecondsHandlerEP10sysctl_oidPviP10sysctl_req"]
   },
   "tables": {
+    "__ZTV11IOHIDDevice": {
+      "count": 334,
+      "constant": "kVtableSlotsIOHIDDevice",
+      "methods": {
+        "kSlotPadTransport": [275, "__ZNK11IOHIDDevice18newTransportStringEv"],
+        "kSlotPadManufacturer": [276, "__ZNK11IOHIDDevice21newManufacturerStringEv"],
+        "kSlotPadProduct": [277, "__ZNK11IOHIDDevice16newProductStringEv"],
+        "kSlotPadVendorID": [278, "__ZNK11IOHIDDevice17newVendorIDNumberEv"],
+        "kSlotPadProductID": [279, "__ZNK11IOHIDDevice18newProductIDNumberEv"],
+        "kSlotPadVersion": [280, "__ZNK11IOHIDDevice16newVersionNumberEv"],
+        "kSlotPadUsage": [282, "__ZNK11IOHIDDevice21newPrimaryUsageNumberEv"],
+        "kSlotPadUsagePage": [283, "__ZNK11IOHIDDevice25newPrimaryUsagePageNumberEv"],
+        "kSlotPadDescriptor": [284, "___cxa_pure_virtual"],
+        "kSlotPadGetReport": [286, "__ZN11IOHIDDevice9getReportEP18IOMemoryDescriptor15IOHIDReportTypej"],
+        "kSlotPadSetReport": [287, "__ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej"],
+        "kSlotPadLocation": [296, "__ZNK11IOHIDDevice19newLocationIDNumberEv"],
+        "kSlotPadInterval": [302, "__ZNK11IOHIDDevice23newReportIntervalNumberEv"]
+      }
+    },
     "__ZTV25IOGeneralMemoryDescriptor": {
       "count": 77,
       "methods": {

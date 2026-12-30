@@ -4,6 +4,9 @@
 #include "usb_host.hpp"
 #include "boot_device.hpp"
 #include "dwc2_host.hpp"
+#include "interrupt_memory.hpp"
+#include "oneup_native.hpp"
+#include "oneup_pad.hpp"
 #include "platform.hpp"
 #include "port.hpp"
 #include "usb_sleep.hpp"
@@ -158,6 +161,8 @@ struct Request {
     uint8_t setup[8];
     AppleUSBHostRequest *apple;
     IOMemoryDescriptor *memory;
+    OneUpPad *pad;
+    bool relative;
     // Isochronous only. The interrupt can't use the memory descriptor, so the buffer is mapped.
     uint64_t start;
     Transaction *transactions;
@@ -184,6 +189,8 @@ struct Pipe {
     Pipe *next;
     IOUSBHostPipe *apple;
     platform::UncachedDmaRegion memory;
+    unsigned slot;
+    OneUpPad pad;
 };
 
 // The high speed hub that translates for a low or full speed device, and the port there
@@ -203,6 +210,9 @@ struct State {
     AppleUSBHostPort *port;
     Route route[128]; // by device address
     Pipe *pipes;
+    platform::UncachedDmaRegion interrupt_page;
+    InterruptMemory interrupts;
+    uint32_t interrupt_opens, interrupt_closes, interrupt_errors;
     Request *spare;
     IOReturn abort_status;
     bool port_pending;
@@ -238,6 +248,25 @@ void Client::load(Request &r, uint32_t offset, uint8_t *to, uint32_t length) noe
     else kpi_IOMemoryDescriptor_readBytes(r.memory, offset, to, length);
 }
 void Client::store(Request &r, uint32_t offset, const uint8_t *from, uint32_t length) noexcept {
+    if (r.pad && !offset && r.length == OneUpPad::input_size) {
+        uint8_t mouse[OneUpPad::mouse_size];
+        const auto us = g.bus.now();
+        // Let any in-progress relative click finish before switching. Once
+        // the embedded parser is ready, keep the physical report intact and
+        // deliver the scan only once through the separate trackpad device.
+        if (!r.pad->buttons && oneup::forward(from, length, us)) {
+            r.pad->reset();
+        } else if (r.pad->translate(from, length, us, mouse)) {
+            r.relative = kpi_IOMemoryDescriptor_writeBytes(r.memory, 0, mouse, sizeof(mouse)) == sizeof(mouse);
+            if (r.relative) {
+                if (!r.pad->active) {
+                    r.pad->active = true;
+                    kpi_IORegistryEntry_setPropBool(g.controller, "OneUpPointerActive", true);
+                }
+                return;
+            }
+        }
+    }
     if (r.transactions) around(r, offset, length, [&](auto *p, auto at, auto n) { kpi_memcpy(p, from + at, n); });
     else kpi_IOMemoryDescriptor_writeBytes(r.memory, offset, from, length);
 }
@@ -275,6 +304,8 @@ void release_memory(Request &r) noexcept {
     r.memory = nullptr;
 }
 void Client::finish(Request &r, Result result) noexcept {
+    // Keep bus accounting in wire bytes. Only the recipient sees the shorter mouse report.
+    if (r.relative && r.actual == OneUpPad::input_size) r.actual = OneUpPad::mouse_size;
     if (r.transactions)
         while (r.actual < r.length)
             transacted(r, static_cast<uint32_t>(r.actual++), result, 0, kpi_mach_absolute_time());
@@ -359,29 +390,88 @@ Pipe *find(const IOUSBHostPipe *apple) noexcept {
 }
 const uint8_t *descriptor(IOUSBHostPipe *pipe) noexcept { return kpi_IOUSBHostPipe_getEndpointDescriptor(pipe, 1); }
 
+Memory allocate_buffer(Pipe &p, const Target &t) noexcept {
+    if (g.interrupt_page.valid()) p.slot = g.interrupts.take(t);
+    if (p.slot) {
+        const auto &page = g.interrupt_page;
+        auto buffer = InterruptMemory::slice({page.as<uint8_t>(), static_cast<uint32_t>(page.phys)}, p.slot);
+        mem_zero(buffer.bytes, InterruptMemory::stride);
+        return buffer;
+    }
+    if (!p.memory.alloc(t.memory_bytes(), 4096, 0xffffffff)) return {};
+    return {p.memory.as<uint8_t>(), static_cast<uint32_t>(p.memory.phys)};
+}
+
+void release_buffer(Pipe &p) noexcept {
+    if (p.slot) g.interrupts.release(p.slot);
+    else p.memory.release();
+}
+
+// Startup diagnostics only, no report data. Report which part of opening the
+// endpoint failed even when the caller receives a generic IOKit error.
+IOReturn pipe_error(uint16_t address, const uint8_t *ep, IOReturn why, const char *stage) noexcept {
+    if (ep && (ep[3] & 3) == 3) {
+        kpi_IORegistryEntry_setPropU64(g.controller, "InterruptOpenErrors", ++g.interrupt_errors, 32);
+        kpi_IORegistryEntry_setPropStr(g.controller, "InterruptOpenStage", stage);
+        kpi_IORegistryEntry_setPropU64(g.controller, "InterruptOpenStatus", static_cast<uint32_t>(why), 32);
+        if (g.interrupt_errors <= 4)
+            klog("[pectin:usb-c] interrupt %u/%x: %s (%x)\n", address, ep[2], stage, why);
+    }
+    return why;
+}
+
+uint64_t device_number(IOUSBHostDevice *device, const char *key) noexcept {
+    auto *property = kpi_IORegistryEntry_copyProperty(reinterpret_cast<const IORegistryEntry *>(device), key);
+    if (!property) return 0;
+    const void *number = kpi_OSMetaClassBase_metaCast(property, "OSNumber");
+    const uint64_t value = number ? kpi_OSNumber_unsigned64BitValue(number) : 0;
+    kpi_OSObject_release(property);
+    return value;
+}
+
 IOReturn open_pipe(const PipeArguments &a, uint32_t speed, uint16_t address, IOUSBHostPipe *&result) noexcept {
     result = nullptr;
     auto *apple = kpi_IOUSBHostPipe_withDescriptorsAndOwners(a.endpoint, a.configuration, g.controller, a.device,
                                                              a.interface, static_cast<uint8_t>(speed), address);
-    if (!apple) return kIOReturnNoMemory;
-    const auto where = target(descriptor(apple), speed, address);
+    const auto *raw = static_cast<const uint8_t *>(a.endpoint);
+    if (!apple) return pipe_error(address, raw, kIOReturnNoMemory, "owner");
+    const auto *ep = descriptor(apple);
+    const auto where = ep ? target(ep, speed, address) : Target{};
     auto *p = static_cast<Pipe *>(kpi_IOMallocData(sizeof(Pipe)));
     IOReturn why = kIOReturnNoMemory;
+    const char *stage = "pipe";
     if (p) {
         new (p) Pipe{};
-        if (!where.valid()) why = kIOReturnBadArgument;
-        else if (p->memory.alloc(where.memory_bytes(), 4096, 0xffffffff)) {
-            if (core().open(p->core, where, {p->memory.as<uint8_t>(), static_cast<uint32_t>(p->memory.phys)})) {
-                p->apple = result = apple;
-                p->next = g.pipes;
-                g.pipes = p;
-                return kIOReturnSuccess;
+        if (!where.valid()) {
+            why = kIOReturnBadArgument;
+            stage = "descriptor";
+        } else {
+            stage = "dma";
+            if (const Memory buffer = allocate_buffer(*p, where); buffer.bytes) {
+                if (core().open(p->core, where, buffer)) {
+                    p->apple = result = apple;
+                    p->next = g.pipes;
+                    g.pipes = p;
+                    if (a.device && where.type == Type::interrupt && where.speed == Speed::low &&
+                        where.in && where.number == 2 && where.hub_port == 6 &&
+                        OneUpPad::matches(device_number(a.device, "idVendor"), device_number(a.device, "idProduct"),
+                                          where.hub_port, ep[2], where.packet)) {
+                        p->pad.enabled = true;
+                        oneup::attach();
+                        kpi_IORegistryEntry_setPropBool(g.controller, "OneUpPointerActive", false);
+                    }
+                    if (where.type == Type::interrupt)
+                        kpi_IORegistryEntry_setPropU64(g.controller, "InterruptOpens", ++g.interrupt_opens, 32);
+                    return kIOReturnSuccess;
+                }
+                why = kNoBandwidth;
+                stage = "schedule";
             }
-            why = kNoBandwidth;
         }
-        p->memory.release();
+        release_buffer(*p);
         kpi_IOFreeData(p, sizeof(Pipe));
     }
+    pipe_error(address, ep ? ep : raw, why, stage);
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(apple));
     return why;
 }
@@ -409,7 +499,10 @@ IOReturn close_pipe(AppleUSBHostController *self, IOUSBHostPipe *apple) noexcept
         *link = p->next;
         g.abort_status = kIOReturnAborted;
         core().close(p->core);
-        p->memory.release();
+        if (p->pad.enabled) oneup::cancel();
+        if (p->core.where().type == Type::interrupt)
+            kpi_IORegistryEntry_setPropU64(g.controller, "InterruptCloses", ++g.interrupt_closes, 32);
+        release_buffer(*p);
         kpi_IOFreeData(p, sizeof(Pipe));
         break;
     }
@@ -454,6 +547,7 @@ IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
     if (!r) return kIOReturnNoMemory;
     *r = {};
     r->apple = apple;
+    if (p->pad.enabled) r->pad = &p->pad;
     r->length = length;
     r->memory = length ? memory : nullptr;
     r->timeout = call<uint32_t>(apple, kpi::kSlotUsbReqGetTimeout);
@@ -496,6 +590,10 @@ IOReturn abort_pipe(void *, IOUSBHostPipe *apple, IOReturn status, IOService *ow
     core().abort(p->core, Result::aborted, [owner](const Request &r) {
         return !owner || call<IOService *>(r.apple, kpi::kSlotUsbReqGetClient) == owner;
     });
+    if (p->pad.enabled) {
+        p->pad.reset();
+        oneup::cancel();
+    }
     work();
     return kIOReturnSuccess;
 }
@@ -513,6 +611,10 @@ IOReturn pause_pipes(IOUSBHostDevice *device, bool on) noexcept {
     for (auto *p = g.pipes; p; p = p->next) {
         if (p->core.where().address != address) continue;
         core().pause(p->core, on);
+        if (on && p->pad.enabled) {
+            p->pad.reset();
+            oneup::cancel();
+        }
         result = kIOReturnSuccess;
     }
     work();
@@ -796,6 +898,8 @@ const char *bring_up() noexcept {
     if (!kpi_registerPrioritySleepWakeInterest(system_power, nullptr, nullptr) ||
         !apple_usb::ends_sleep(port::interrupt))
         klog("[pectin:usb-c] devices can't end the sleep\n");
+    const bool ready = g.interrupt_page.alloc(InterruptMemory::bytes, 4096, 0xffffffff);
+    kpi_IORegistryEntry_setPropU64(controller, "InterruptBufferSlots", ready ? InterruptMemory::count : 0, 32);
     kpi_AppleUSBHostController_registerService(g.controller, 0);
     klog("[pectin:usb-c] DWC2 %08x as a host with %u channels\n", hardware.id, hardware.channels);
     return nullptr;

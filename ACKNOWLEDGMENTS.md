@@ -19,6 +19,10 @@ The twelve settings in [`imx219_tune`](drivers/camera/cam_rp1_regs.hpp) are adap
 
 The DWC2 drivers for the [device](drivers/usb/device/dwc2.hpp) and [host](drivers/usb/host/dwc2_host.hpp) mode are Pectin’s own. [TinyUSB’s driver](https://github.com/hathach/tinyusb/blob/69c6e5875ab69c84bbee600b11e03e315d6eeaa5/src/portable/synopsys/dwc2/dcd_dwc2.c), the [Linux driver](https://github.com/raspberrypi/linux/tree/62b7f1a1659cec9ec87828a82ec956b1d1c2f5fc/drivers/usb/dwc2) and Raspberry Pi’s [BCM2835 peripherals manual](https://pip.raspberrypi.com/documents/RP-008249-DS-bcm2835-peripherals.pdf#page=200) were references for the registers and the order of the steps. No code was copied.
 
+## ONE UP trackpad
+
+The [ONE UP adapter](docs/oneup.md) uses the virtual HID approach and the embedded trackpad protocol documented by Alexandre Daoud, Kishor Prins and the [VoodooInput contributors](https://github.com/acidanthera/VoodooInput/tree/d897813718c2ef9ad143b6a86240fe52dcb1693e/VoodooInput/VoodooInputSimulator). The [Linux Magic Mouse driver](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-magicmouse.c) also documents report identifiers and contact fields. These are protocol references. Pectin builds its own implementation without either driver.
+
 ## HEVC
 
 - The decoder uses the [HM-16.22 reference tables](https://vcgit.hhi.fraunhofer.de/jct-vc/HM/-/blob/HM-16.22/source/Lib/TLibCommon/ContextTables.h). Those tables supply the [CABAC initialization values](media/hevc/lib/cabac.h), copyright 2010–2020 ITU/ISO/IEC, under the [HM BSD license](third_party/licenses/hm.txt). The [table generator](tools/hevc/contexts.py) checks the source header’s SHA-256 digest before generating the table.

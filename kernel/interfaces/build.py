@@ -99,6 +99,7 @@ SOURCES = [
     "apple_usb_dma.cpp",
     "usb_device.cpp",
     "usb_host.cpp",
+    "oneup_native.cpp",
     "power_supply.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
@@ -366,6 +367,7 @@ def main() -> None:
     # Fit the drivers in the fixed image budget. Header and discovery code
     # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
     compact = {
+        "oneup_native.cpp",
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
