@@ -17,6 +17,8 @@ By default, the port takes USB devices on the Compute Module 5 and is for power 
 
 ## USB devices
 
+The Argon ONE UP connects its built-in keyboard and [trackpad](oneup.md) to this controller through an internal hub.
+
 Keyboards, drives, hubs, headsets and webcams can use the port instead. **This mode is in testing.** Use this line in `config.txt`:
 
 ```

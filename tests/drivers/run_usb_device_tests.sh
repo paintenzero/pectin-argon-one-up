@@ -6,12 +6,13 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
-for suite in device host port; do
+for suite in device host port oneup; do
     xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
         -Idrivers/usb/device -Idrivers/usb/host -Idrivers/wifi -Iplatform/bcm2712 "tests/drivers/usb_${suite}_test.cpp" -o "$work/$suite"
 done
 "$work/device"
 "$work/host"
+"$work/oneup"
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     -Wno-c99-designator -Wno-missing-field-initializers -I"${1:?missing kernel object directory}" -Ikernel/runtime \
     -Iplatform/bcm2712 -Idrivers/usb/device -Idrivers/display -Idrivers/ethernet -Idrivers/storage -Idrivers/wifi \

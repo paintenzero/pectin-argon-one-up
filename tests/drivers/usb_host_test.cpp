@@ -1,4 +1,6 @@
 #include "dwc2_host.hpp"
+#include "interrupt_memory.hpp"
+#include "oneup_pad.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -1641,6 +1643,115 @@ void test_time() {
     }
 }
 
+void test_oneup_pad() {
+    static_assert(OneUpPad::matches(0x6080, 0x8061, 6, 0x82, 8));
+    static_assert(!OneUpPad::matches(0x6080, 0x8060, 7, 0x82, 8)); // keyboard media keys
+    static_assert(!OneUpPad::matches(0x6080, 0x8061, 6, 0x81, 8)); // boot keyboard
+    static_assert(!OneUpPad::matches(0x6080, 0x8061, 7, 0x82, 8));
+    static_assert(!OneUpPad::matches(0x6080, 0x8061, 6, 0x82, 16));
+    static_assert(!OneUpPad::matches(0, 0x8061, 6, 0x82, 8));
+    OneUpPad pad{};
+    uint8_t out[6]{};
+    uint64_t now = 1000000;
+    // Independent hand-packed coordinates x=0x345, y=0x123 and a physical click.
+    const uint8_t raw[8] = {9, 0x53, 0x21, 0x45, 0x33, 0x12, 0x34, 0x12};
+    assert(!pad.translate(raw, 8, now, out));
+    pad.enabled = true;
+    for (unsigned i = 0; i < 8; ++i) assert(!pad.translate(raw, i, now, out));
+    const uint8_t mouse[8] = {1, 1, 1, 1, 1, 1};
+    assert(!pad.translate(mouse, 8, now, out));
+    assert(pad.translate(raw, 8, now, out));
+    assert(pad.x == 0x345 && pad.y == 0x123 && out[0] == 1 && out[1] == 1 && !out[2] && !out[3]);
+    auto packet = [&](unsigned tip, unsigned count, unsigned x, unsigned y, unsigned stamp = 1) {
+        uint8_t data[8] = {9, uint8_t(tip), uint8_t(count), uint8_t(x), uint8_t((x >> 8) | (y << 4)),
+                           uint8_t(y >> 4), uint8_t(stamp), uint8_t(stamp >> 8)};
+        now += 8000;
+        assert(pad.translate(data, 8, now, out));
+        assert(out[0] == 1);
+    };
+    packet(0x53, 0x21, 0x34a, 0x120); // drag
+    assert(out[1] == 1 && out[2] == 5 && out[3] == 253);
+    packet(0x52, 1, 0x34a, 0x120); // release
+    assert(!out[1] && !out[2] && !out[3]);
+    packet(0x23, 1, 1600, 1000);
+    assert(!out[2] && !out[3]);
+    packet(0x23, 1, 0, 1088);
+    assert(out[2] == 129 && out[3] == 88);
+    packet(0x13, 1, 700, 500); // finger change
+    assert(!out[2] && !out[3]);
+    packet(0x13, 2, 700, 520, 0xffff);
+    packet(0x23, 0, 400, 900, 0xffff); // second contact, same scan
+    assert(!out[2] && !out[3] && !out[4]);
+    packet(0x13, 2, 700, 540, 0); // timer wrap
+    assert(!out[4]);
+    packet(0x13, 2, 736, 556, 1);
+    assert(!out[2] && !out[3] && out[4] == 255 && out[5] == 1);
+    packet(0x13, 1, 900, 200);
+    assert(!out[2] && !out[3] && !out[4] && !out[5]);
+    now += 200000;
+    packet(0x13, 1, 1400, 800);
+    assert(!out[2] && !out[3]);
+    packet(0x11, 1, 1100, 300); // palm
+    assert(!out[2] && !out[3]);
+    packet(0x13, 1, 4095, 4095);
+    assert(!out[2] && !out[3]);
+    packet(0, 0x40, 0, 0);
+    assert(out[1] == 2);
+    packet(0, 0, 0, 0);
+    assert(!out[1]);
+}
+
+void test_oneup_hub() {
+    Rig rig;
+    Gadget hub, audio, kb{.speed = Speed::low}, pad{.speed = Speed::low};
+    rig.connect_hub(hub, {&audio, &kb, &pad});
+    kb.port = 6;
+    pad.port = 7;
+    InterruptMemory pool{};
+    rig.memory = InterruptMemory::bytes;
+    Memory page{rig.bus.memory.data(), Bus::address};
+    rig.open(hub, 0x81, Type::interrupt, 1, 2048);
+    auto &speaker = rig.open(audio, 1, Type::isochronous, 192, 8);
+    rig.open(audio, 0x82, Type::isochronous, 96, 8);
+    assert(!pool.take(Target{}));
+    assert(!pool.take(rig.target(audio, 1, Type::isochronous, 192, 8)));
+    assert(!pool.take(rig.target(audio, 1, Type::bulk, 64)));
+    assert(!pool.take(rig.target(hub, 0x82, Type::interrupt, 1024, 8)));
+    Core::Pipe pipes[4]{};
+    Request rx[4]{};
+    for (unsigned i = 0; i < 4; ++i) {
+        Gadget &g = i < 2 ? kb : pad;
+        const uint8_t ep = 0x81 + (i & 1);
+        g.ep[ep].packet = 8;
+        auto t = rig.target(g, ep, Type::interrupt, 8, 80);
+        auto slot = pool.take(t);
+        assert(slot == i + 1);
+        assert(rig.host.open(pipes[i], t, InterruptMemory::slice(page, slot)));
+        rx[i] = bulk(Bytes(8));
+        rig.submit(pipes[i], rx[i]);
+    }
+    auto sound = timed(100, 192, 3);
+    assert(rig.host.submit(speaker, sound, 0) == Result::done);
+    rig.work();
+    rig.run(50000);
+    for (unsigned i = 0; i < 4; ++i)
+        (i < 2 ? kb : pad).ep[0x81 + (i & 1)].in = {pattern(8, i + 1)};
+    rig.finish(sound);
+    for (auto &frame : sound.list) assert(frame.result == int(Result::done) && frame.actual == frame.length);
+    for (unsigned i = 0; i < 4; ++i) {
+        rig.finish(rx[i]);
+        assert(is(rx[i], Result::done) && rx[i].data == pattern(8, i + 1));
+        rig.host.close(pipes[i]);
+        pool.release(i + 1);
+    }
+    assert(!rig.bus.translator.aborted);
+    const auto t = rig.target(kb, 0x81, Type::interrupt, 8, 80);
+    for (unsigned i = 1; i <= pool.count; ++i) assert(pool.take(t) == i);
+    assert(!pool.take(t));
+    pool.release(2);
+    assert(pool.take(t) == 2 && !pool.take(t));
+}
+
 void test_hardware() {
     Bus bus;
     const auto hw = probe(bus);
@@ -1668,6 +1779,8 @@ int main() {
     test_together();
     test_split();
     test_split_interrupt();
+    test_oneup_hub();
+    test_oneup_pad();
     test_plan();
     test_slow_hub();
     test_sharing();
