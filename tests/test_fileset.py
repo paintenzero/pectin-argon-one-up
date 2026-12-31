@@ -216,6 +216,48 @@ class ImageAbiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 nvme_arguments(profile, "16", invalid)
 
+    def test_nvme_completion_sampling_is_opt_in(self):
+        profile = "pectin_pi5=1"
+        self.assertEqual(nvme_arguments(profile, None, None, None), profile)
+        self.assertEqual(nvme_arguments("", None, None, "1"), "pectin_nvme_cqe=1")
+        self.assertEqual(nvme_arguments(profile, "16", "0", "1"),
+                         profile + " pectin_nvme_qd=16 pectin_nvme_hmb_mb=0 pectin_nvme_cqe=1")
+        for existing in ("pectin_nvme_cqe", "pectin_nvme_cqe=0", "pectin_nvme_cqe=1"):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile + " " + existing, None, None, "1")
+        for invalid in ("", "0", "2", "01", "1 debug=1", "-1", "1\n", 1, True):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile, "16", "0", invalid)
+
+    def test_nvme_admission_is_independent_of_ring_size(self):
+        profile = "pectin_pi5=1"
+        self.assertEqual(nvme_arguments(profile, None, slots=None), profile)
+        self.assertEqual(nvme_arguments("", None, slots="4"), "pectin_nvme_slots=4")
+        for depth in ("16", "64"):
+            self.assertEqual(nvme_arguments(profile, depth, "0", "1", "4"),
+                             profile + " pectin_nvme_qd=" + depth +
+                             " pectin_nvme_hmb_mb=0 pectin_nvme_cqe=1 pectin_nvme_slots=4")
+        for existing in ("pectin_nvme_slots", "pectin_nvme_slots=4", "pectin_nvme_slots=16"):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile + " " + existing, None, slots="4")
+        for invalid in ("", "0", "04", "1", "8", "16", "4 debug=1", "-4", "4\n", 4, True):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile, "16", slots=invalid)
+
+    def test_nvme_reset_is_explicit(self):
+        profile = "pectin_pi5=1"
+        self.assertEqual(nvme_arguments(profile, None, reset=None), profile)
+        self.assertEqual(nvme_arguments("", None, reset="1"), "pectin_nvme_reset=1")
+        self.assertEqual(nvme_arguments(profile, "16", "0", "1", "4", "1"),
+                         profile + " pectin_nvme_qd=16 pectin_nvme_hmb_mb=0 pectin_nvme_cqe=1"
+                         " pectin_nvme_slots=4 pectin_nvme_reset=1")
+        for existing in ("pectin_nvme_reset", "pectin_nvme_reset=0", "pectin_nvme_reset=1"):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile + " " + existing, None, reset="1")
+        for invalid in ("", "0", "01", "2", "1 other=1", "-1", "1\n", 1, True):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile, None, reset=invalid)
+
     def boot(self, command):
         return BootArguments(0x10000, 0x2000, 0xa000, 0xb000, 0x3800,
                              0x9000, 4096, 1024, 768, 0x2800, 501, command)

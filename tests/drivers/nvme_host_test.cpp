@@ -271,6 +271,28 @@ static void mapping() {
 }
 
 static void startup() {
+    // Final partial sleeps, 64-bit clock carry, CAP.TO maximum, late wake and
+    // an immediate success. The initial poll is never delayed.
+    for (uint64_t budget : {0ull, 1ull, 999ull, 1000ull, 1001ull, 2500ull, 127500000ull}) {
+        const uint64_t began = UINT64_MAX - 490;
+        uint64_t fake = began;
+        unsigned reads = 0;
+        assert(!paced_ready(began, budget, [&] { ++reads; return false; }, [&] { return fake; },
+            [&](uint32_t n) {
+                assert(n > 0 && n <= 1000 && n <= budget - (fake - began));
+                fake += n;
+            }));
+        assert(fake - began == budget && reads == 1 + (budget + 999) / 1000);
+        assert(paced_ready(began, budget, [] { return true; }, [&] { return fake; }, [](auto) { assert(false); }));
+    }
+    uint64_t fake = 0;
+    unsigned sleeps = 0;
+    assert(!paced_ready(0, 5000, [] { return false; }, [&] { return fake; }, [&](uint32_t us) {
+        assert(us == 1000 && !sleeps++);
+        fake += 5001;
+    }));
+    assert(sleeps == 1);
+
     for (unsigned value = 0; value < 4096; ++value) {
         const auto cap = Timing::decode((value << 24) | 0xffffff, value >> 8);
         assert(cap.stride == (4u << (value >> 8)));

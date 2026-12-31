@@ -108,7 +108,10 @@ def main():
                          "of the boot volume; XNU serves it as kern.bootuuid. Empty = not set.")
     args = ap.parse_args()
     args.extra_args = nvme_arguments(args.extra_args, os.environ.get("PECTIN_NVME_QD"),
-                                    os.environ.get("PECTIN_NVME_HMB_MB"))
+                                    os.environ.get("PECTIN_NVME_HMB_MB"),
+                                    os.environ.get("PECTIN_NVME_CQE"),
+                                    os.environ.get("PECTIN_NVME_SLOTS"),
+                                    os.environ.get("PECTIN_NVME_RESET"))
     if args.boot_uuid:
         import uuid as _uuid
         try:

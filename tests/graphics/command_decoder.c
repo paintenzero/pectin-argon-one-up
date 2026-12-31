@@ -131,7 +131,7 @@ check_addresses(struct vctx *v, struct v3d_group *grp, const uint8_t *p, uint32_
  * addresses. Those states, and the texture memory itself, must lie in job
  * BOs. vpm gets a bit for each input value that the code loads. */
 static void
-check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what, uint32_t *vpm)
+check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what, uint32_t *vpm, bool fragment)
 {
    if (addr & 7)
       ERR(v, "%s code address 0x%08x not 8-byte aligned", what, addr);
@@ -185,6 +185,8 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what, uin
          }
          uint32_t w;
          memcpy(&w, u, 4);
+         if (fragment && nunif < sizeof(v->st->fragment_words) / sizeof(v->st->fragment_words[0]))
+            v->st->fragment_words[nunif] = w;
          if (instr.type == V3D_QPU_INSTR_TYPE_ALU && !is_wrtmuc)
             from_unif[instr.sig.ldunifrf ? instr.sig_addr & 63 : 0] = w;
          if (is_wrtmuc) {
@@ -260,11 +262,13 @@ check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after
    V3D71_GL_SHADER_STATE_RECORD_unpack(p, &r);
    attr_records = (struct attr_records){ .count = num_attrs };
    check_shader(v, r.coordinate_shader_code_address, r.coordinate_shader_uniforms_address,
-                "coordinate shader", &attr_records.vpm[0]);
+                "coordinate shader", &attr_records.vpm[0], false);
    check_shader(v, r.vertex_shader_code_address, r.vertex_shader_uniforms_address, "vertex shader",
-                &attr_records.vpm[1]);
+                &attr_records.vpm[1], false);
+   v->st->fragment_varyings = r.number_of_varyings_in_fragment_shader;
+   memset(v->st->fragment_words, 0, sizeof(v->st->fragment_words));
    check_shader(v, r.fragment_shader_code_address, r.fragment_shader_uniforms_address,
-                "fragment shader", NULL);
+                "fragment shader", NULL, true);
    if (!lookup(v, r.coordinate_shader_uniforms_address, 4) ||
        !lookup(v, r.vertex_shader_uniforms_address, 4) ||
        !lookup(v, r.fragment_shader_uniforms_address, 4))
@@ -331,9 +335,9 @@ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
    struct V3D71_GEOMETRY_SHADER_STATE_RECORD g;
    V3D71_GEOMETRY_SHADER_STATE_RECORD_unpack(p, &g);
    check_shader(v, g.geometry_bin_mode_shader_code_address, g.geometry_bin_mode_shader_uniforms_address,
-                "geometry shader (bin)", NULL);
+                "geometry shader (bin)", NULL, false);
    check_shader(v, g.geometry_render_mode_shader_code_address, g.geometry_render_mode_shader_uniforms_address,
-                "geometry shader (render)", NULL);
+                "geometry shader (render)", NULL, false);
    if (!lookup(v, g.geometry_bin_mode_shader_uniforms_address, 4) ||
        !lookup(v, g.geometry_render_mode_shader_uniforms_address, 4))
       ERR(v, "GS shader record 0x%08x: uniform stream outside the job BOs", rec);

@@ -14,3 +14,4 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -Wl,-dead_strip \
     -I"$objects" tests/drivers/nvme_driver_test.cpp -o "$work/driver"
 "$work/driver"
 "$work/driver" --compact
+"$work/driver" --compact --slots4

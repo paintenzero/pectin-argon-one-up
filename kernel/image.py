@@ -19,11 +19,14 @@ DEVICE_TREES = (
 )
 
 
-def nvme_arguments(arguments, depth, hmb_mb=None):
+def nvme_arguments(arguments, depth, hmb_mb=None, cqe=None, slots=None, reset=None):
     """Keep the XNU profile unchanged unless a storage override was requested."""
     for key, value, allowed in (
         ("pectin_nvme_qd", depth, ("16", "64")),
         ("pectin_nvme_hmb_mb", hmb_mb, ("0",)),
+        ("pectin_nvme_cqe", cqe, ("1",)),
+        ("pectin_nvme_slots", slots, ("4",)),
+        ("pectin_nvme_reset", reset, ("1",)),
     ):
         if value is None:
             continue

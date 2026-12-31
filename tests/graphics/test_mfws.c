@@ -1091,6 +1091,113 @@ test_mip_levels(uint32_t conn, struct mf_offline *off)
    g_fail += fails;
 }
 
+/* Check the actual command stream, independently of the compiler's
+ * ordering of constants. Include high row products and negative biases. */
+static void
+test_image_uniforms(uint32_t conn, struct mf_offline *off)
+{
+   const struct {
+      unsigned w, h, tw, th, pitch, x, y;
+      int input, blend;
+      float shift, tint;
+   } cases[] = {
+      {1920, 1200, 1250, 800, 5056, 301, 193, MFWS_IN_TEX, MFWS_BLEND_SOVER, 0, 1},
+      {1920, 1080, 1250, 800, 5056, 409, 211, MFWS_IN_XRG, MFWS_BLEND_NONE, 0, 1},
+      {67, 8192, 31, 17, 65536, 36, 8175, MFWS_IN_TEX, MFWS_BLEND_NONE, 0, 1},
+      {8192, 67, 4096, 29, 16448, 4096, 38, MFWS_IN_TEX, MFWS_BLEND_SOVER, 0, 1},
+      {1920, 1080, 1250, 800, 5056, 409, 211, MFWS_IN_TEX, MFWS_BLEND_SOVER, .25f, 1},
+      {1920, 1080, 1250, 800, 5056, 409, 211, MFWS_IN_TEX, MFWS_BLEND_SOVER, 0, .875f},
+   };
+   struct mf_bo *from = mf_bo_create(&g_dev, 5056 * 800 + 68, "image source");
+   struct mf_bo *to = mf_bo_create(&g_dev, 7680 * 1200, "image destination");
+   bool ok = from && to;
+   for (unsigned k = 0; ok && k < sizeof(cases) / sizeof(cases[0]); ++k) {
+      const unsigned w = cases[k].w, h = cases[k].h, tw = cases[k].tw, th = cases[k].th, pitch = cases[k].pitch;
+      const unsigned x = cases[k].x, y = cases[k].y;
+      const float white[] = {cases[k].tint, 1, 1, 1}, left = x + cases[k].shift;
+      struct mfws_vertex v[4];
+      rect(v, left, y, left + tw, y + th, 0, 0, 1, 1, white);
+      struct mfws_draw d = {
+         .dst = surf(to, w, h, (w * 4 + 63) & ~63u, 4), .tex = {surf(from, tw, th, pitch, 4)},
+         .op = MFWS_OP_IMG, .in = {cases[k].input, MFWS_IN_WHT}, .blend = cases[k].blend,
+         .clip_x1 = w, .clip_y1 = h, .count = 4, .strip = 1, .verts = v
+      };
+      d.tex[0].normalized = d.tex[0].linear = 1;
+      d.tex[0].bo_offset = 68;
+      d.tex[0].len = from->size;
+      const uint32_t at = off->cl_count;
+      ok = mfws_draw(conn, &d);
+      mfws_flush();
+      struct mf_cl_stats st;
+      ok = ok && off->cl_count == at + 1 &&
+           !mf_validate_submit(&g_dev, &off->cl[at], off->bos, off->bo_count, &st, stdout);
+      if (ok && (cases[k].shift || cases[k].tint != 1)) {
+         ok = st.fragment_varyings != 0;
+      } else if (ok) {
+         const uint32_t words[] = {from->offset + 68, (th - 1) * pitch + 4 * (tw - 1), pitch, 0u - y * pitch - x * 4};
+         ok = !st.fragment_varyings;
+         for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+            bool found = false;
+            for (unsigned j = 0; j < sizeof(st.fragment_words) / sizeof(st.fragment_words[0]); ++j)
+               found |= st.fragment_words[j] == words[i];
+            ok &= found;
+         }
+      }
+      if (!ok) printf("FAIL image uniforms case %u\n", k);
+   }
+   mf_bo_destroy(&g_dev, from);
+   mf_bo_destroy(&g_dev, to);
+   if (ok) puts("PASS image uniforms and varyings");
+   else g_fail++;
+}
+
+/* A repeated small, GPU-clean draw may be skipped. Switching between
+ * the direct and general sampler must start a new picture even when the
+ * requested filter and every vertex are identical. */
+static void
+test_image_reuse(uint32_t conn, struct mf_offline *off)
+{
+   struct mf_bo *from = mf_bo_create(&g_dev, 256 * 32, "reuse source");
+   struct mf_bo *to = mf_bo_create(&g_dev, 512 * 96, "reuse destination");
+   const float clear[] = {0, 0, 0, 1}, white[] = {1, 1, 1, 1}, params[MFWS_CPROG_FLOATS] = {0};
+   struct mfws_vertex v[4];
+   bool ok = from && to;
+   for (unsigned i = 0; ok && i < 16; ++i) {
+      const unsigned variant = i / 2;
+      const bool general = variant == 1;
+      const unsigned x = variant >= 3 ? 15 : 14;
+      rect(v, x, 12, x + 47, 43, 0, 0, 1, 1, white);
+      struct mfws_draw d = {
+         .dst = surf(to, 128, 96, 512, 4), .tex = {surf(from, 47, 31, variant >= 4 ? 252 : 256, 4)},
+         .op = MFWS_OP_IMG, .in = {MFWS_IN_TEX, MFWS_IN_WHT}, .blend = MFWS_BLEND_SOVER,
+         .clip_x1 = 128, .clip_y1 = 96, .count = 4, .strip = 1, .verts = v
+      };
+      d.dst.gen = 10 + i + (variant == 7);
+      d.tex[0].gpu_clean = d.tex[0].normalized = 1;
+      d.tex[0].gen = 41 + (variant >= 6);
+      d.tex[0].cparams = general ? params : NULL;
+      d.tex[0].bo_offset = variant >= 5 ? 4 : 0;
+      d.tex[0].len = from->size;
+      const unsigned at = off->cl_count;
+      ok = mfws_clear(conn, &d.dst, clear) && mfws_draw(conn, &d);
+      mfws_wrote(to->handle, d.dst.gen + 1);
+      mfws_flush();
+      if (i & 1) {
+         ok = ok && off->cl_count == at;
+      } else {
+         struct mf_cl_stats st;
+         ok = ok && off->cl_count == at + 1 &&
+              !mf_validate_submit(&g_dev, &off->cl[at], off->bos, off->bo_count, &st, stdout) &&
+              (st.fragment_varyings != 0) == general;
+      }
+      if (!ok) printf("FAIL image reuse step %u\n", i);
+   }
+   mf_bo_destroy(&g_dev, from);
+   mf_bo_destroy(&g_dev, to);
+   if (ok) puts("PASS image reuse and invalidation");
+   else g_fail++;
+}
+
 /* Encode both screen sizes. The decoder also checks that the binning
  * and rendering commands agree on the tile dimensions. */
 static void
@@ -4476,6 +4583,8 @@ main(int argc, char **argv)
       test_mip_levels(conn, &off);
       test_scanout_copy(conn, &off);
       test_scanout_tiles(conn, &off);
+      test_image_uniforms(conn, &off);
+      test_image_reuse(conn, &off);
       if (argc == 3) {
          struct mf_perf_counters c;
          mf_perf_take_reset(&c);

@@ -43,6 +43,21 @@ constexpr bool settled(uint32_t value, bool enabled) {
     return enabled ? (value & 3) == 1 : !(value & 1);
 }
 
+// Cooperatively pace watchdog recovery only. Keep the same elapsed-time
+// limit as wait_us_until, including a final check on return from sleep.
+// Unsigned elapsed time also handles a clock carry. Each wait gets a
+// separate budget, and no new budget is started on a spurious wake.
+template<class Read, class Now, class Pause>
+bool paced_ready(uint64_t began, uint64_t budget_us, Read ready, Now now, Pause pause) {
+    while (!ready()) {
+        const uint64_t elapsed = now() - began;
+        if (elapsed >= budget_us) return false;
+        const uint64_t left = budget_us - elapsed;
+        pause(left >= 1000 ? 1000u : uint32_t(left));
+    }
+    return true;
+}
+
 struct QueueAddresses {
     uint64_t submission, completion;
 };
@@ -51,8 +66,11 @@ struct QueueAddresses {
 // must remain untouched until the controller accepts Set Features.
 // With MSI-X the host must not use INTMS and INTMC (NVMe base specification 3.1.4).
 template<class IO, class Wait, class Prepare, class Publish, class Submit>
-bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit, unsigned depth = io_depth) {
-    io.wr32(config, 0);
+bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit, unsigned depth = io_depth,
+           bool keep_sizes = false) {
+    // At recovery only, retain the exact CC fields set by the enable below.
+    // The configuration left by an earlier boot is unknown at startup.
+    io.wr32(config, keep_sizes ? entry_sizes : 0);
     if (!wait(false)) return false;
 
     const auto admin = prepare(0);

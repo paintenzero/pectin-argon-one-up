@@ -64,6 +64,45 @@ inline constexpr uint32_t kPcieMiscAxiIntfCtrl = 0x416Cu;
 inline constexpr uint32_t kPcieMiscAxiRdErr = 0x4170u;
 inline constexpr uint32_t kPcieHardDebug = 0x4304u;
 
+// Read the BCM2712 root port itself. No downstream configuration cycles,
+// change of selected device, status clearing, or reprogramming a live link.
+// The same fields can be compared on firmware and cold-start paths.
+template<class R>
+uint32_t bridge_sample(const R &rc, uint32_t port) noexcept {
+    uint32_t sample = (port & 255u) << 16;
+    if ((port & 0xb0u) != 0xb0u || port == UINT32_MAX) return sample;
+    const uint32_t axi = rc.rd32(kPcieMiscAxiIntfCtrl), ctrl = rc.rd32(kPcieMiscCtrl1);
+    if (axi == UINT32_MAX || ctrl == UINT32_MAX) return sample;
+    return sample | 0x8000u | ((ctrl & 32u) << 9) | (axi & 0x3fffu);
+}
+
+struct RootStatus {
+    uint64_t port, aer;
+};
+
+template<class R>
+[[gnu::cold, clang::minsize]] RootStatus root_status(const R &rc, uint32_t port) noexcept {
+    RootStatus s{UINT64_MAX, UINT64_MAX};
+    if ((port & 0xb0u) != 0xb0u || port == UINT32_MAX) return s;
+    // BCM2712's mandatory PCI Express capability starts at 0xac.
+    s.port = uint64_t(rc.rd32(kPcieCapLinkStatusOff - 8)) << 32 | rc.rd32(kPcieCapLinkStatusOff);
+    // Follow at most eight local extended-capability headers. Only AER
+    // status words are sampled. Skip unsupported or corrupt lists.
+    uint32_t off = 0x100;
+    for (unsigned n = 0; n < 8; ++n) {
+        const uint32_t h = rc.rd32(off);
+        if (h == UINT32_MAX || !(h & 0xf0000u) || !(h & 0xffffu)) break;
+        if (uint16_t(h) == 1) {
+            if (off <= 0xfecu)
+                s.aer = uint64_t(rc.rd32(off + 4)) << 32 | rc.rd32(off + 0x10);
+            break;
+        }
+        off = h >> 20;
+        if (off < 0x100 || (off & 3)) break;
+    }
+    return s;
+}
+
 inline constexpr uint64_t kPcie1Win0CpuBase = 0x1B80000000ULL;
 inline constexpr uint64_t kPcie1Win0PciBase = 0x0080000000ULL;
 inline constexpr uint64_t kPcie1Win0Size = 0x0080000000ULL;
@@ -170,7 +209,7 @@ struct BufferMapping {
 struct Request {
     Request *next;
     uint32_t pending;     /* commands at the drive, plus one while the sender may add more */
-    bool sender_waiting;  /* for pending to fall below kRequestDepth */
+    bool sender_waiting;  /* waiting for capacity within this request */
     bool background;
     bool failed;
     bool is_write;
@@ -184,11 +223,16 @@ struct NvmeDriver {
     static constexpr uint32_t kMaxIoSlots = 32u;
     // Keep CID indexing and the physical PRP layout fixed. The compact queue
     // leaves one ring entry empty and reserves one for a polled request.
-    static constexpr uint32_t slot_limit_mask(uint32_t depth) noexcept {
-        return depth == protocol::compact_depth ?
-            (1u << (protocol::compact_depth - 2u)) - 1u : 0xffffffffu;
-    }
     static constexpr uint32_t kRequestDepth = 8u;   /* commands of one request at the drive */
+    // Limit ordinary work independently of the SQ/CQ geometry. Even the
+    // largest request must leave room for another regular command.
+    struct Admission { uint32_t mask, slots, per_request; };
+    static constexpr Admission admission(uint32_t depth, uint32_t requested) noexcept {
+        const uint32_t normal = depth == protocol::compact_depth ? depth - 2u : kMaxIoSlots;
+        const uint32_t slots = requested == 4u ? 4u : normal;
+        return {0xffffffffu >> (kMaxIoSlots - slots), slots,
+                slots > kRequestDepth ? kRequestDepth : slots - 1u};
+    }
     // Pages of prp_list_dma after those of the slots.
     static constexpr uint32_t kAuxPage = kMaxIoSlots, kPolledPage = kMaxIoSlots + 1u, kPages = kMaxIoSlots + 2u;
     // One command, from the time it is claimed until it is done.
@@ -200,6 +244,7 @@ struct NvmeDriver {
         uint32_t completed; /* low 32 bits of data completions before this attempt */
         uint64_t offset;  /* of its data in the request */
         uint64_t deadline;
+        uint64_t mismatch; // last unexpected completion while this attempt was outstanding
         protocol::Command command;
     };
 
@@ -215,7 +260,11 @@ struct NvmeDriver {
     bool watching;        /* the watchdog thread has a deadline */
     uint8_t reset_reason; /* 1: fatal status, 2/3: mismatched/timed-out admin command and its opcode */
     bool unmatched, poll_skipped; /* sticky until reboot */
+    bool confirm_cqe;      /* ordinary data CQ only, opt in with pectin_nvme_cqe=1 */
+    bool deferred_cqe;     /* the current head needs another stable check (irq_lock) */
+    uint64_t cqe_events;   /* sample disagreements and unsettled observations */
     uint64_t interrupts;
+    Admission limits;     /* immutable through controller resets */
     uint32_t slot_mask;   /* claimed slots */
     uint32_t slot_waiters;
     uint16_t io_tag_gen;
@@ -255,8 +304,12 @@ struct NvmeDriver {
     bool write_cache; /* the drive's volatile write cache is enabled */
     // Reset diagnostics under lock. No command, address or disk contents are retained.
     uint8_t last_csts, reset_step, admin_error;
+    RootStatus last_root;
+    uint64_t disable_info;
+    bool paced_reset;
     uint64_t recovery;
     uint64_t timeout_info;
+    uint64_t timeout_cqe;
     void *provider;
 };
 
@@ -545,6 +598,7 @@ bool setup_host_memory(NvmeDriver &d) noexcept {
 
 void set_io_online(NvmeDriver &d, bool on) noexcept {
     IrqLock held(d);
+    if (!on) d.deferred_cqe = false;
     d.io_online = on;
 }
 
@@ -569,6 +623,7 @@ void queue_slot_locked(NvmeDriver &d, uint32_t index) noexcept {
     kpi_nanoseconds_to_absolutetime(kIoTimeoutMs * 1000000ULL, &span);
     slot.deadline = now + span;
     slot.completed = uint32_t(d.read_ops + d.write_ops);
+    slot.mismatch = 0;
     slot.issued = true;
     mem_copy(q.sq_dma.as<protocol::Command>() + q.cursor.tail, &slot.command, sizeof(protocol::Command));
     q.cursor.tail = (q.cursor.tail + 1u == q.depth) ? 0u : static_cast<uint16_t>(q.cursor.tail + 1u);
@@ -630,17 +685,96 @@ void end_command_locked(NvmeDriver &d, uint32_t index, protocol::Outcome result)
     }
 }
 
-void reap_io_cq_locked(NvmeDriver &d) noexcept {
+// A stale completion unrelated to a later timeout must not be attributed to
+// the timed out attempt. Snapshot only aggregate flags while the host owns
+// this entry. Neither the second read nor the flags authorize a completion.
+[[gnu::cold, clang::minsize]] void note_mismatch_locked(
+        NvmeDriver &d, const volatile protocol::Completion &entry, uint16_t cid, uint16_t status) noexcept {
+    d.unmatched = true;
+    platform::dsb_ld();
+    const uint16_t again = entry.id;
+    const uint32_t index = cid & (NvmeDriver::kMaxIoSlots - 1u);
+    const auto &named = d.io_slots[index];
+    const uint64_t flags = (uint64_t(status >> 1) << 32) |
+        (uint64_t(entry.queue != d.io_q.qid) << 47) |
+        (uint64_t(entry.submission_head >= d.io_q.depth) << 48) |
+        (uint64_t(cid == 0) << 49) | (uint64_t(cid == 0xffffu) << 50) |
+        (uint64_t(cid >> 15) << 51) | (uint64_t((cid & 0x7fe0u) == 0) << 52) |
+        (uint64_t(!(d.limits.mask & (1u << index))) << 53) |
+        (uint64_t(named.issued) << 54) | (uint64_t(cid && !named.issued && named.tag == cid) << 55) |
+        (uint64_t(again != cid) << 56) | (uint64_t(entry.status != status) << 57);
+    const uint32_t completed = uint32_t(d.read_ops + d.write_ops);
+    for (auto &slot : d.io_slots) {
+        if (!slot.issued) continue;
+        const uint32_t diff = slot.tag ^ cid;
+        const uint32_t count = uint8_t(slot.mismatch >> 24);
+        slot.mismatch = flags | ((completed - slot.completed) & 0xffffffu) |
+            (uint64_t(count < 255 ? count + 1 : count) << 24) |
+            (uint64_t((diff & 31u) == 0) << 58) | (uint64_t(diff < 32u) << 59) |
+            (uint64_t(diff && !(diff & (diff - 1u))) << 60) | (uint64_t(slot.tag == again) << 61);
+    }
+}
+
+// DW3 contains the CID, phase and status together. The queue is little
+// endian, uncached DMA. Use a single aligned word load, not a read-modify
+// operation or an exclusive load. Volatile DMA can be updated by the drive.
+struct CqeWord {
+    uint32_t operator()(const volatile protocol::Completion &entry) const noexcept {
+        using Word [[gnu::may_alias]] = uint32_t;
+        static_assert(alignof(protocol::Completion) >= alignof(Word));
+        static_assert(__builtin_offsetof(protocol::Completion, id) == 12);
+        static_assert(__builtin_offsetof(protocol::Completion, status) == 14);
+        return *reinterpret_cast<const volatile Word *>(&entry.id);
+    }
+};
+
+void publish_samples(void *object, const NvmeDriver &d) noexcept {
+    const uint64_t counts = __atomic_load_n(&d.cqe_events, __ATOMIC_RELAXED);
+    kpi_IORegistryEntry_setPropU64(object, "PectinNVMeCQESamples", counts | d.confirm_cqe, 64u);
+}
+
+template<class Read = CqeWord>
+void reap_io_cq_locked(NvmeDriver &d, Read read = {}) noexcept {
     if (!d.io_online) return;
     auto &q = d.io_q;
     bool reaped = false;
     for (;;) {
         auto *entry = q.cq_dma.as<volatile protocol::Completion>() + q.cursor.head;
         platform::dsb_ld();
-        if (bool(entry->status & 1u) != q.cursor.phase) break;
-        platform::dsb_ld();
-        const uint16_t cid = entry->id;
-        const auto outcome = protocol::decode_status(entry->status);
+        uint16_t cid, status;
+        if (d.confirm_cqe && !d.polled_id) {
+            const uint32_t first = read(*entry);
+            if (bool(first & 0x10000u) != q.cursor.phase) break;
+            platform::dsb_ld();
+            const uint32_t word = read(*entry);
+            platform::dsb_ld();
+            if (word != first) {
+                const bool settled = read(*entry) == word && bool(word & 0x10000u) == q.cursor.phase;
+                platform::dsb_ld();
+                __atomic_fetch_add(&d.cqe_events, 2ull + (uint64_t(!settled) << 32), __ATOMIC_RELAXED);
+                if (!settled) {
+                    // Leave this entry for a later poll. The idle watchdog also
+                    // polls before deciding whether to reset. No busy loop.
+                    d.deferred_cqe = true;
+                    note_mismatch_locked(d, *entry, uint16_t(first), uint16_t(first >> 16));
+                    break;
+                }
+            }
+            cid = uint16_t(word);
+            status = uint16_t(word >> 16);
+            if (entry->queue != q.qid || entry->submission_head >= q.depth) {
+                d.deferred_cqe = true;
+                note_mismatch_locked(d, *entry, cid, status);
+                break;
+            }
+            d.deferred_cqe = false;
+        } else {
+            if (bool(entry->status & 1u) != q.cursor.phase) break;
+            platform::dsb_ld();
+            cid = entry->id;
+            status = entry->status;
+        }
+        const auto outcome = protocol::decode_status(status);
         if (++q.cursor.head == q.depth) {
             q.cursor.head = 0;
             q.cursor.phase = !q.cursor.phase;
@@ -654,7 +788,7 @@ void reap_io_cq_locked(NvmeDriver &d) noexcept {
         const uint32_t index = cid & (NvmeDriver::kMaxIoSlots - 1u);
         const auto &slot = d.io_slots[index];
         if (slot.issued && slot.tag == cid) end_command_locked(d, index, outcome);
-        else d.unmatched = true;
+        else note_mismatch_locked(d, *entry, cid, status);
     }
     if (reaped) {
         d.bar0.wr32(protocol::doorbell(q.qid, protocol::Queue::completion, d.db_stride_bytes), q.cursor.head);
@@ -733,14 +867,36 @@ bool setup_msix(NvmeDriver &d) noexcept {
     return (config.read(d.where, cap) & (enable | function_mask)) == enable;
 }
 
-[[gnu::cold, clang::minsize]] bool enable_controller_and_create_ioq(NvmeDriver &driver) noexcept {
+[[gnu::cold, clang::minsize]] bool enable_controller_and_create_ioq(NvmeDriver &driver,
+                                                                  bool paced_reset = false) noexcept {
     const auto wait = [&](bool enabled) {
         driver.reset_step = enabled ? 2 : 1;
-        return platform::wait_us_until(uint64_t(driver.timeout_ms) * 1000, 100, [&] {
+        // Observe the existing CSTS reads only. CC and the failing endpoint
+        // get no extra reads. Never sample doorbells or queue addresses.
+        const uint64_t began = now_usec();
+        uint8_t first = 0, seen = 0;
+        bool sampled = false;
+        const auto ready = [&] {
             const uint32_t status = driver.bar0.rd32(protocol::status);
             driver.last_csts = uint8_t(status);
+            if (!sampled) first = driver.last_csts;
+            sampled = true;
+            seen |= driver.last_csts;
             return protocol::settled(status, enabled);
-        });
+        };
+        const uint64_t budget = uint64_t(driver.timeout_ms) * 1000;
+        const bool ok = paced_reset ?
+            protocol::paced_ready(began, budget, ready, now_usec, [](uint32_t us) {
+                if (us == 1000u) kpi_IOSleep(1);
+                else kpi_IODelay(us);
+            }) : platform::wait_us_until(budget, 100, ready);
+        if (!enabled && driver.resets) {
+            const uint64_t ticks = (now_usec() - began) / 10000;
+            const uint32_t port = driver.rc.rd32(platform::kPcieMiscPcieStatus);
+            driver.disable_info = first | (uint32_t(driver.last_csts) << 8) | (uint32_t(seen) << 16) |
+                                  (port << 24) | ((ticks < 65535 ? ticks : 65535) << 32);
+        }
+        return ok;
     };
     const auto prepare = [&](unsigned id) {
         return (id ? driver.io_q : driver.admin_q).prepare();
@@ -750,17 +906,18 @@ bool setup_msix(NvmeDriver &d) noexcept {
         return admin_command(driver, cmd, 1000000);
     };
     set_io_online(driver, false);
-    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit, driver.io_q.depth)) return false;
+    if (!protocol::start(driver.bar0, wait, prepare, platform::dsb_st, submit, driver.io_q.depth, paced_reset))
+        return false;
     driver.needs_reset = false;
     driver.reset_step = 6;  // HMB, if allocated
     return true;
 }
 
 // Clear Bus Master Enable. The read back waits until writes the drive already sent have arrived.
-void stop_drive_dma(NvmeDriver &d) noexcept {
+uint16_t stop_drive_dma(NvmeDriver &d) noexcept {
     Config config{d.rc};
     config.write(d.where, pci::command, (config.read(d.where, pci::command) & 0xFFFFu) & ~4u);
-    (void)config.read(d.where, pci::command);
+    return uint16_t(config.read(d.where, pci::command));
 }
 
 /* Reset a drive that stopped answering. The caller holds d.lock.
@@ -781,15 +938,17 @@ void stop_drive_dma(NvmeDriver &d) noexcept {
     ++d.resets;
     klog("[pectin:nvme] The drive stopped answering; reset #%u\n", d.resets);
     // Local PCIe root port only. Reuse CSTS reads in the existing reset sequence.
-    const uint32_t port = d.rc.rd32(platform::kPcieMiscPcieStatus) & 0xffu;
+    const uint32_t port_state = d.rc.rd32(platform::kPcieMiscPcieStatus);
+    const uint32_t port = port_state & 0xffu;
+    d.last_root = root_status(d.rc, port_state);
     d.admin_error = 0;
     // A controller reset disables the host memory buffer. Return the same one.
-    const bool ok = enable_controller_and_create_ioq(d) &&
+    const bool ok = enable_controller_and_create_ioq(d, d.paced_reset) &&
                     (!d.hmb.count || enable_host_memory(d, true) == protocol::Outcome::success);
     d.recovery = (uint64_t(d.resets) << 32) | (reason << 24) | (uint32_t(d.admin_error) << 20) |
                  (ok ? 0u : uint32_t(d.reset_step) << 16) | (uint32_t(d.last_csts) << 8) | port;
     if (!ok) {
-        stop_drive_dma(d);
+        d.disable_info |= uint64_t(stop_drive_dma(d)) << 48;
         d.info.online = false;
         klog("[pectin:nvme] The reset failed; the drive is offline\n");
     }
@@ -833,7 +992,9 @@ bool reset_due_locked(NvmeDriver &d, uint64_t &deadline) noexcept {
     // At the last pre-reset check, did the rest of the queue make progress?
     // Save counts and command kind only. Never publish identifiers or addresses.
     d.timeout_info = 0;
+    d.timeout_cqe = 0;
     if (now >= deadline && oldest) {
+        d.timeout_cqe = oldest->mismatch;
         uint64_t late_ns;
         kpi_absolutetime_to_nanoseconds(now - deadline, &late_ns);
         const uint64_t late = late_ns / 10000000u;  // 10 ms units, saturated at 40.95 s
@@ -871,7 +1032,12 @@ bool reset_due_locked(NvmeDriver &d, uint64_t &deadline) noexcept {
         // The watchdog is the sole writer after registration. Never publish from
         // the interrupt, with a drive lock held, or before DMA has been fenced.
         if (provider) {
+            kpi_IORegistryEntry_setPropU64(provider, "PectinNVMeDisable", d.disable_info, 64u);
+            kpi_IORegistryEntry_setPropU64(provider, "PectinNVMePortAtReset", d.last_root.port, 64u);
+            kpi_IORegistryEntry_setPropU64(provider, "PectinNVMeAERAtReset", d.last_root.aer, 64u);
             kpi_IORegistryEntry_setPropU64(provider, "PectinNVMeTimeout", d.timeout_info, 64u);
+            kpi_IORegistryEntry_setPropU64(provider, "PectinNVMeCQE", d.timeout_cqe, 64u);
+            publish_samples(provider, d);
             kpi_IORegistryEntry_setPropU64(provider, "PectinNVMeRecovery", d.recovery, 64u);
         }
     }
@@ -910,13 +1076,13 @@ void finish_requests(void *self) noexcept {
             if (d.slot_waiters) wake_one(&d.slot_waiters);
             return -1;
         }
-        if (r.pending > NvmeDriver::kRequestDepth) {
+        if (r.pending > d.limits.per_request) {
             r.sender_waiting = true;
             held.sleep(&r.pending);
             r.sender_waiting = false;
             continue;
         }
-        const auto available = NvmeDriver::slot_limit_mask(d.io_q.depth) & ~d.slot_mask;
+        const auto available = d.limits.mask & ~d.slot_mask;
         if (!d.resetting && available) {
             const auto index = static_cast<uint32_t>(__builtin_ctz(available));
             d.slot_mask |= 1u << index;
@@ -982,6 +1148,7 @@ bool sample_health_locked(NvmeDriver &d, uint64_t timeout_us) noexcept {
     })) return false;
     if (refresh && g_prov_inst) {
         kpi_IORegistryEntry_setPropU64(g_prov_inst, "PectinNVMESMARTMicros", now_usec() - now, 64u);
+        publish_samples(g_prov_inst, d);
         const auto &h = d.info.smart;
         if (h.temperature_k > 273 && h.temperature_k < 400)
             kpi_IORegistryEntry_setPropU64(g_prov_inst, "SMARTTemperatureC", h.temperature_k - 273u, 32u);
@@ -1163,6 +1330,12 @@ void unmap() noexcept {
     if (g.locked) {
         IrqLock held(d);
         if (!d.online || !d.io_online || d.resetting || d.polled_id) return false;
+        // A locked poll would switch to the original consumer and hold
+        // the watchdog lock. Resolve a deferred head before that switch.
+        if (d.deferred_cqe) {
+            reap_io_cq_locked(d);
+            if (d.deferred_cqe) return false;
+        }
         issue();
         d.polled_id = g.id;
         d.polled_ready = false;
@@ -1889,6 +2062,11 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
 
     uint32_t requested = protocol::io_depth;
     (void)kpi_PE_parse_boot_argn("pectin_nvme_qd", &requested, sizeof(requested));
+    uint32_t slots = 0;
+    (void)kpi_PE_parse_boot_argn("pectin_nvme_slots", &slots, sizeof(slots));
+    drv->limits = NvmeDriver::admission(protocol::data_depth(requested), slots);
+    uint32_t confirm = 0;
+    drv->confirm_cqe = kpi_PE_parse_boot_argn("pectin_nvme_cqe", &confirm, sizeof(confirm)) && confirm == 1;
     if (!drv->lock || !drv->bar0.map(bar0_pa, 0x10000u) || !drv->scratch_dma.alloc(4096u, 4096u) ||
         !drv->prp_list_dma.alloc(NvmeDriver::kPages * protocol::page_size, 4096u) ||
         !drv->admin_q.allocate(0, protocol::admin_depth) || !drv->io_q.allocate(1, protocol::data_depth(requested))) {
@@ -1908,6 +2086,8 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
     drv->info.nvme_version = drv->bar0.rd32(protocol::version);
     drv->db_stride_bytes = timing.stride;
     drv->timeout_ms = timing.timeout_ms;
+    uint32_t reset = 0;
+    drv->paced_reset = kpi_PE_parse_boot_argn("pectin_nvme_reset", &reset, sizeof(reset)) && reset == 1;
 
     // Every Pi 5 family tree routes PCIe1's MSIs to MIP1; without them NVMe stays off.
     if (!setup_msix(*drv)) {
@@ -1990,6 +2170,7 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
     if (!rc.map(platform::kPcie1RcBase, 0x10000u)) return false;
 
     uint32_t pcie_st = rc.rd32(platform::kPcieMiscPcieStatus);
+    const uint32_t handoff = bridge_sample(rc, pcie_st);
     bool brought_up = false;
     if ((pcie_st & (kPcieStatusPhylinkup | kPcieStatusDlActive)) !=
         (kPcieStatusPhylinkup | kPcieStatusDlActive)) {
@@ -2018,6 +2199,7 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
         kind = id && id != pci::absent ? config.read(first, pci::class_revision) >> 8 : 0;
     };
     identify();
+    const bool trained_here = brought_up || kind == pci::bridge_class;
     if (kind == pci::bridge_class && !brought_up) {
         // Number the buses from reset instead of building on what the firmware left.
         if (!pcie1_bringup_link(rc)) {
@@ -2028,6 +2210,10 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
         identify();
     }
 
+    const uint32_t trained = rc.rd32(platform::kPcieMiscPcieStatus);
+    const uint64_t bridge = handoff | uint64_t(bridge_sample(rc, trained)) << 32 |
+                            (uint64_t(trained_here) << 63);
+    const auto initial_root = root_status(rc, trained);
     const uint16_t link = static_cast<uint16_t>(rc.rd32(kPcieCapLinkStatusOff) >> 16);
     NvmeDriver *drv = nullptr;
     if (kind == pci::nvme_class) {
@@ -2176,8 +2362,15 @@ void pcie1_set_outbound_win(MmioRegion &rc, uint32_t win, uint64_t cpu_addr, uin
     kpi_IORegistryEntry_setPropU64(prov, "IOPCIExpressLinkStatus", drv->info.link_status, 32u);
     kpi_IORegistryEntry_setPropU64(prov, "PCIeLinkGen", drv->info.pcie_gen, 32u);
     kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeQueueDepth", drv->io_q.depth, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeSlots", drv->limits.slots, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeBridge", bridge, 64u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMePortBoot", initial_root.port, 64u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeAERBoot", initial_root.aer, 64u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeReadyLimitMS", drv->timeout_ms, 32u);
+    kpi_IORegistryEntry_setPropU64(prov, "PectinNVMeResetMode", drv->paced_reset, 32u);
     kpi_IORegistryEntry_setPropU64(prov, "HMBPreferredPages", drv->info.hmpre_pages, 32u);
     kpi_IORegistryEntry_setPropU64(prov, "HMBAllocatedPages", drv->info.hmb_bytes / protocol::page_size, 32u);
+    publish_samples(prov, *drv);
     {
         // Publish the boot value before this provider is visible to the watchdog.
         platform::ScopedIoLock guard(drv->lock);

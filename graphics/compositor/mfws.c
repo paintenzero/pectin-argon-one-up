@@ -1771,6 +1771,28 @@ build_fs(uint64_t key)
       nir_store_var(&b, c, tlb_dst(&b, false, true, false, false, true), 0xf);
       return b.shader;
    }
+   if (KEY_BGRA_COPY(key)) {
+      /* Integral BGRA translations have white modulation and use pixel
+       * coordinates. Declaring UV and colour varyings here would still
+       * make the QPU read them. Feed the three constants directly from
+       * the draw's uniform stream, leaving only the texture read. */
+      nir_variable *o = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+      o->data.location = FRAG_RESULT_DATA0;
+      nir_def *xy = nir_f2u32(&b, nir_load_frag_coord(&b));
+      nir_def *plan = nir_load_uniform(&b, 3, 32, nir_imm_int(&b, 0), .base = 0, .range = 12,
+                                       .dest_type = nir_type_uint32);
+      /* mfws_plan_bgra_copy limits covered y to 8191 and pitch to 65536.
+       * Both factors fit 24 bits. Keep the 32-bit product, wrapping
+       * translation bias and final bound for helper invocations. */
+      nir_def *row = nir_umul24(&b, nir_channel(&b, xy, 1), nir_channel(&b, plan, 1));
+      nir_def *byte = nir_iadd(&b, row, nir_ishl_imm(&b, nir_channel(&b, xy, 0), 2));
+      nir_def *offset = nir_umin(&b, nir_iadd(&b, byte, nir_channel(&b, plan, 2)), nir_channel(&b, plan, 0));
+      nir_def *c = nir_unpack_unorm_4x8(&b, ubo_load(&b, 1, 2, offset));
+      nir_def *out = nir_vec4(&b, nir_channel(&b, c, 2), nir_channel(&b, c, 1), nir_channel(&b, c, 0),
+                              KEY_IN(key, 0) == MFWS_IN_XRG ? nir_imm_float(&b, 1.0f) : nir_channel(&b, c, 3));
+      nir_store_var(&b, o, out, 0xf);
+      return b.shader;
+   }
    g_ycc_texels = KEY_YCC_TEXELS(key);
    g_half_420 = KEY_HALF_420(key);
    g_next[0] = KEY_NEXT(key, 0);
@@ -1811,17 +1833,6 @@ build_fs(uint64_t key)
    nir_def *out;
    switch (KEY_OP(key)) {
    case MFWS_OP_IMG: {
-      if (KEY_BGRA_COPY(key)) {
-         nir_def *xy = nir_f2u32(&b, nir_load_frag_coord(&b));
-         nir_def *plan = ubo_load(&b, 4, 1, nir_imm_int(&b, POFF(tex[0].direct)));
-         nir_def *row = nir_imul(&b, nir_channel(&b, xy, 1), nir_channel(&b, plan, 2));
-         nir_def *byte = nir_iadd(&b, row, nir_ishl_imm(&b, nir_channel(&b, xy, 0), 2));
-         nir_def *offset = nir_umin(&b, nir_iadd(&b, byte, nir_channel(&b, plan, 3)), nir_channel(&b, plan, 0));
-         nir_def *c = nir_unpack_unorm_4x8(&b, ubo_load(&b, 1, 2, offset));
-         out = nir_vec4(&b, nir_channel(&b, c, 2), nir_channel(&b, c, 1), nir_channel(&b, c, 0),
-                        KEY_IN(key, 0) == MFWS_IN_XRG ? one : nir_channel(&b, c, 3));
-         break;
-      }
       if (KEY_TF(key) == MFWS_TF_CMA) {
          nir_def *cs = nir_fsat(&b, col);
          nir_def *ca = nir_channel(&b, cs, 3);
@@ -4074,6 +4085,8 @@ draw_locked(const struct mfws_draw *d)
          tp->last2 = (int32_t)(((s->width - 1u) * (n.fmt[t] == MFWS_FMT_X420 ? 2u : 1u)) & ~3u) - 4;
       }
    }
+   /* The shader reads the inline words, but same_picture_locked still
+    * depends on this parameter block distinguishing the two samplers. */
    if (KEY_BGRA_COPY(cp_key))
       dp->tex[0].direct = direct;
    for (int t = 0, k = 1; t < ntex; t++)
@@ -4170,6 +4183,12 @@ draw_locked(const struct mfws_draw *d)
       md.textures[0] = (struct mf_texture_binding){ .surface = &uif, .linear_filter = true, .clamp_to_edge = true };
    }
    md.pipeline = p;
+   if (KEY_BGRA_COPY(cp_key)) {
+      md.fragment_count = 3;
+      md.fragment_words[0] = direct.last;
+      md.fragment_words[1] = direct.pitch;
+      md.fragment_words[2] = direct.bias;
+   }
    md.vb.bo = vb;
    md.vb.offset = 0;
    md.vb.stride = VERTEX_STRIDE;

@@ -48,28 +48,49 @@ static std::vector<Sleeper *> sleepers;
 static thread_local Sleeper self;
 static thread_local bool interrupts = true;
 static thread_local int spinning, locked;
+static thread_local uint64_t test_clock;
 static unsigned io_depth_test = 64;
 static unsigned io_slots_test = 32;
 static_assert(pr::data_depth(0) == 64 && pr::data_depth(15) == 64 && pr::data_depth(16) == 16 &&
               pr::data_depth(17) == 64 && pr::data_depth(64) == 64 && pr::data_depth(~0u) == 64);
-static_assert(NvmeDriver::slot_limit_mask(16) == 0x3fffu && NvmeDriver::slot_limit_mask(64) == ~0u);
+static_assert(NvmeDriver::admission(16, 0).mask == 0x3fffu && NvmeDriver::admission(64, 0).mask == ~0u);
+static_assert(NvmeDriver::admission(16, 4).mask == 15u && NvmeDriver::admission(64, 4).slots == 4u);
+static_assert(NvmeDriver::admission(16, 4).per_request == 3 && NvmeDriver::admission(64, 0).per_request == 8);
+static_assert(NvmeDriver::admission(16, 1).slots == 14 && NvmeDriver::admission(64, ~0u).slots == 32);
 
 struct Diagnostics {
+    std::atomic<uint64_t> disable{0};
+    std::atomic<uint64_t> root_port{0}, aer{0};
     std::atomic<uint64_t> recovery{0}, timeout{0}, smart_us{0};
+    std::atomic<uint64_t> cqe{0};
+    std::atomic<uint64_t> samples{0};
 };
 
 extern "C" {
 bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t value, unsigned bits) {
     auto &diag = *static_cast<Diagnostics *>(self);
     CHECK(!spinning && interrupts);
-    if (!strcmp(key, "PectinNVMESMARTMicros")) {
+    if (!strcmp(key, "PectinNVMeCQESamples")) {
+        CHECK(bits == 64);
+        diag.samples = value;
+    } else if (!strcmp(key, "PectinNVMESMARTMicros")) {
         CHECK(locked && bits == 64);
         diag.smart_us = value;
     } else if (!strcmp(key, "SMARTPercentUsed") || !strcmp(key, "PectinCompletionInterrupts")) {
         CHECK(locked);
+    } else if (!strcmp(key, "PectinNVMeDisable")) {
+        CHECK(!locked && bits == 64);
+        diag.disable = value;
+    } else if (!strcmp(key, "PectinNVMePortAtReset")) {
+        CHECK(!locked && bits == 64);
+        diag.root_port = value;
+    } else if (!strcmp(key, "PectinNVMeAERAtReset")) {
+        CHECK(!locked && bits == 64);
+        diag.aer = value;
     } else {
         CHECK(!locked && bits == 64);
         if (!strcmp(key, "PectinNVMeTimeout")) diag.timeout = value;
+        else if (!strcmp(key, "PectinNVMeCQE")) diag.cqe = value;
         else {
             CHECK(!strcmp(key, "PectinNVMeRecovery"));
             diag.recovery = value;
@@ -79,7 +100,11 @@ bool kpi_IORegistryEntry_setPropU64(void *self, const char *key, uint64_t value,
 }
 void pectin_darwin_iolog_tramp(const char *fmt, const uint64_t *, size_t) { if (getenv("LOG")) fputs(fmt, stderr); }
 void kpi_IODelay(unsigned us) { real_sleep(us * 1000ull); }
-void kpi_clock_get_uptime(uint64_t *t) { *t = uptime(); }
+void kpi_IOSleep(unsigned ms) {
+    CHECK(ms == 1 && !spinning && interrupts);
+    real_sleep(ms * 1000000ull);
+}
+void kpi_clock_get_uptime(uint64_t *t) { *t = test_clock ? test_clock : uptime(); }
 void kpi_absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 void kpi_nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 void *kpi_IOMallocData(size_t n) { return malloc(n); }
@@ -305,6 +330,7 @@ struct Drive : Diagnostics {
     std::atomic<uint16_t> fail_status{uint16_t(0x281 << 1)};
     std::atomic<bool> stalled{false};        // takes commands but answers none
     std::atomic<bool> stubborn{false};       // ignores CC.EN
+    std::atomic<bool> require_sizes{false}; // accepts disable only if CC retains the queue sizes
     std::atomic<unsigned> health_error{0}, fail_step{0}, admin_failure{0};
     std::atomic<unsigned> offers{0}, cache_queries{0};
     std::atomic<bool> stick_on_offer{false};
@@ -320,7 +346,7 @@ struct Drive : Diagnostics {
     uint64_t reg64(unsigned offset) { return reg(offset) | uint64_t(reg(offset + 4)) << 32; }
     bool bus_master() { return *reinterpret_cast<volatile uint32_t *>(rc + platform::kPcieExtCfgData + 4) & 4; }
 
-    void answer(unsigned q, uint16_t id, uint16_t status) {
+    void answer(unsigned q, uint16_t id, uint16_t status, bool bad_head = false) {
         // Check for room before publishing the phase bit. A poller may return
         // this slot immediately, even before the simulated interrupt.
         const unsigned head = reg(pr::doorbell(uint16_t(q), pr::Queue::completion, 4));
@@ -328,6 +354,8 @@ struct Drive : Diagnostics {
         CHECK(next != head);
         auto *entry = reinterpret_cast<volatile pr::Completion *>(host(at[q].completion)) + cq[q];
         entry->result = 0;
+        entry->queue = uint16_t(q);
+        entry->submission_head = uint16_t(bad_head ? depth[q] : sq[q]);
         entry->id = id;
         platform::dsb_st();
         entry->status = uint16_t(status | phase[q]);
@@ -372,7 +400,7 @@ struct Drive : Diagnostics {
         if (!status && (op == 1 || op == 2)) transfer(c);
         if (op == 1) ++writes;
         const unsigned lost = lost_data.exchange(0);
-        if (lost != 1) answer(1, lost == 2 ? 0xffffu : uint16_t(c.word[0] >> 16), status);
+        if (lost != 1) answer(1, lost == 2 ? 0xffffu : uint16_t(c.word[0] >> 16), status, lost == 3);
     }
 
     void fetch(unsigned q) {
@@ -417,6 +445,8 @@ struct Drive : Diagnostics {
                 answer(0, uint16_t(c.word[0] >> 16), 0);
                 continue;
             }
+            const uint16_t cid = uint16_t(c.word[0] >> 16);
+            if (!(cid & 0x8000u)) CHECK((cid & 31u) < io_slots_test);
             for (auto &p : pending) CHECK((p.c.word[0] >> 16) != (c.word[0] >> 16));
             ++commands;
             pending.push_back({c, uptime() + (latency ? random() % latency : 0)});
@@ -426,8 +456,9 @@ struct Drive : Diagnostics {
 
     void run() {
         while (!quit) {
-            const bool on = reg(pr::config) & 1;
-            if (!on && enabled && !stubborn) {
+            const unsigned cc = reg(pr::config);
+            const bool on = cc & 1;
+            if (!on && enabled && !stubborn && (!require_sizes || cc == pr::entry_sizes)) {
                 enabled = false;
                 pending.clear();
                 for (unsigned i = 0x1000; i < 0x1010; i += 4) reg(i) = 0;
@@ -479,6 +510,8 @@ static void boot(uint32_t max_transfer) {
     d.rc.map(uint64_t(drive->rc), sizeof drive->rc);
     d.rc.wr32(platform::kPcieMiscPcieStatus, 0xb0);
     d.provider = static_cast<Diagnostics *>(drive);
+    d.confirm_cqe = getenv("NVME_TEST_LEGACY") == nullptr;
+    d.limits = NvmeDriver::admission(io_depth_test, io_slots_test == 4 ? 4 : 0);
     *reinterpret_cast<uint32_t *>(drive->rc + platform::kPcieExtCfgData + 4) = 6;
     d.where = {1, 0};
     d.db_stride_bytes = 4;
@@ -625,6 +658,11 @@ static void check_recovery(uint32_t count, uint32_t details) {
 // Each synthetic admin queue failure is handled by the real watchdog.
 static void recovery_stage(unsigned step, unsigned result) {
     boot(131072);
+    driver->rc.wr32(0xb4, 0x00010100);
+    driver->rc.wr32(0xbc, 0x20120002);
+    driver->rc.wr32(0x100, 0x00010001);
+    driver->rc.wr32(0x104, 0x00100000);
+    driver->rc.wr32(0x110, 0x00000040);
     drive->health_error = step & 1 ? 2 : 3;
     drive->fail_step = step;
     drive->admin_failure = result;
@@ -637,8 +675,15 @@ static void recovery_stage(unsigned step, unsigned result) {
     }
     const unsigned trigger = step & 1 ? 0x22 : 0x23;
     check_recovery(1, (trigger << 24) | (result << 20) | (step << 16) | (step == 2 ? 0x80 : 0x1b0));
-    CHECK(!drive->timeout);
+    CHECK(!drive->timeout && !drive->cqe);
     CHECK(!drive->dma_errors && driver->online == (step == 0) && drive->bus_master() == driver->online);
+    const uint64_t disabled = drive->disable;
+    CHECK(uint8_t(disabled >> 8) == 0 && uint8_t(disabled >> 24) == (step == 2 ? 0x80 : 0xb0));
+    CHECK(uint8_t(disabled >> 16) == uint8_t(disabled));
+    CHECK((disabled >> 48) == (step ? 2 : 0));
+    CHECK(drive->root_port == (step == 2 ? UINT64_MAX : 0x0001010020120002ull));
+    CHECK(drive->aer == (step == 2 ? UINT64_MAX : 0x0010000000000040ull));
+    CHECK(driver->rc.rd32(0x104) == 0x00100000 && driver->rc.rd32(0x110) == 0x40);
     if (!step) {
         CHECK(driver->hmb.enabled);
         write_ok(0, 64, 4);
@@ -708,11 +753,40 @@ static void dead() {
     for (auto &io : all) CHECK(wait(*io).status == kIOReturnIOError && !io->bytes);
     CHECK(!driver->online && !drive->bus_master());
     check_recovery(1, 0x101b0);
+    const uint64_t disabled = drive->disable;
+    // RDY held high throughout, root still up, timeout elapsed and PCI Bus Master clear.
+    CHECK(uint32_t(disabled) == 0xb0010101u && uint16_t(disabled >> 32) >= 100);
+    CHECK((disabled >> 48) == 2 && !(drive->reg(pr::config) & 1));
     drive->stalled = false;                      // too late
     real_sleep(20000000000ull);
     CHECK(!drive->dma_errors);
     CHECK(blk_doSynchronizeCache(nullptr) != kIOReturnSuccess);
     for (auto &io : all) end(std::move(io));
+}
+
+// Fault injection only. This models one possible controller behavior.
+static void recovery_config() {
+    for (bool paced : {false, true}) {
+        boot(131072);
+        driver->paced_reset = paced;
+        drive->require_sizes = true;
+        drive->lost_data = 1;
+        auto io = start(0, 8, false);
+        CHECK(wait(*io).status == (paced ? kIOReturnSuccess : kIOReturnIOError));
+        check_recovery(1, paced ? 0x1b0 : 0x101b0);
+        CHECK(driver->online == paced && drive->bus_master() == paced);
+        CHECK(drive->starts == (paced ? 2 : 1) && !drive->dma_errors);
+        end(std::move(io));
+        if (paced) {
+            write_ok(0, 64, 42);
+            read_ok(0, 64, 42);
+        }
+    }
+    boot(131072);
+    driver->paced_reset = true;
+    dead();  // A genuinely stuck drive must still be fenced.
+    CHECK(drive->reg(pr::config) == pr::entry_sizes);
+    puts("PASS NVMe watchdog CC compatibility, complete recovery and stuck-controller timeout");
 }
 
 // An answer whose interrupt got lost is found without a reset.
@@ -743,7 +817,242 @@ static void partial_timeout(unsigned lost) {
     check_recovery(1, 0x1b0);
     const uint64_t expected = 40u | (1ull << 32) | (2ull << 40) | (uint64_t(lost == 2) << 49);
     CHECK((drive->timeout & ((1ull << 51) - 1)) == expected);
+    const uint64_t bad = (1ull << 24) | (1ull << 50) | (1ull << 51) |
+                         (uint64_t(io_slots_test < 32) << 53);
+    CHECK(drive->cqe == (lost == 2 ? bad : 0));
     end(std::move(delayed));
+}
+
+// A persistent invalid head must survive the final deadline check, leave
+// its reason in the timeout history, then be cleared by a controller reset.
+static void deferred_reset() {
+    boot(131072);
+    write_ok(0, 8, 3);
+    drive->lost_data = 3;
+    read_ok(0, 8, 3);
+    check_recovery(1, 0x1b0);
+    CHECK((drive->cqe & (1ull << 48)) && (drive->timeout & (1ull << 49)));
+    CHECK(!driver->deferred_cqe && !driver->slot_mask && !drive->dma_errors);
+    CHECK(driver->io_errors == 0 && drive->starts == 2);
+    read_ok(0, 8, 3);
+    puts("PASS NVMe deferred head, controller reset, successful retry and subsequent I/O");
+}
+
+// A single deterministic producer and consumer. No clock wall time or
+// thread scheduling influences the result. Exercise the real slot, doorbell,
+// phase and watchdog paths without moving any data.
+static void completion_history(bool confirm) {
+    NvmeDriver d{};
+    IOSimpleLock lock;
+    d.irq_lock = &lock;
+    alignas(16384) uint8_t bar[16384]{};
+    d.bar0.map(uint64_t(bar), sizeof bar);
+    d.db_stride_bytes = 4;
+    d.online = d.io_online = d.watching = true;
+    d.confirm_cqe = confirm;
+    d.limits = NvmeDriver::admission(io_depth_test, io_slots_test == 4 ? 4 : 0);
+    auto &q = d.io_q;
+    pr::Command sq[pr::io_depth]{};
+    pr::Completion cq[pr::io_depth]{};
+    q.depth = io_depth_test;
+    q.qid = 1;
+    q.sq_dma = {nullptr, 0, uintptr_t(sq), sizeof sq};
+    q.cq_dma = {nullptr, 0, uintptr_t(cq), sizeof cq};
+    q.reset();
+    test_clock = 1;
+    Request ongoing{};
+    ongoing.pending = 1;
+    const auto post = [&] {
+        int i = claim_slot(d, ongoing);
+        CHECK(i >= 0);
+        unsigned pos = q.cursor.tail;
+        CHECK(issue_command(d, i, pr::transfer(false, 0, 1, 0, 0), 0));
+        CHECK(d.bar0.rd32(pr::doorbell(1, pr::Queue::submission, 4)) == q.cursor.tail);
+        CHECK(sq[pos].word[0] >> 16 == d.io_slots[i].tag);
+        return d.io_slots[i].tag;
+    };
+    unsigned head = 0;
+    bool phase = true;
+    const auto complete = [&](uint16_t id, bool irq = true) {
+        cq[head] = {0, 0, q.cursor.tail, 1, id, uint16_t(phase)};
+        if (++head == q.depth) { head = 0; phase = !phase; }
+        if (!irq) return;
+        IrqLock held(d);
+        reap_io_cq_locked(d);
+        CHECK(q.cursor.head == head && q.cursor.phase == phase);
+        CHECK(d.bar0.rd32(pr::doorbell(1, pr::Queue::completion, 4)) == head);
+    };
+    const auto due = [&] {
+        uint64_t deadline;
+        IrqLock held(d);
+        return reset_due_locked(d, deadline);
+    };
+    // Missing interrupt alone: a posted completion is reaped at the deadline.
+    complete(post(), false);
+    test_clock += kIoTimeoutMs * 1000000ull;
+    CHECK(!due() && !d.slot_mask && !d.timeout_info && !d.timeout_cqe);
+    // One write times out after fourteen other successful data commands
+    // while all regular slots are occupied. The cap changes only the number
+    // admitted. It cannot make a missing controller response appear.
+    {
+        std::vector<Request> all(io_slots_test);
+        for (unsigned i = 0; i < io_slots_test; ++i) {
+            all[i].pending = 1;
+            const int slot = claim_slot(d, all[i]);
+            CHECK(slot == int(i) && issue_command(d, slot, pr::transfer(true, 0, 1, 0, 0), 0));
+            if (i == 0) for (unsigned n = 0; n < 14; ++n) complete(post());
+        }
+        test_clock += kIoTimeoutMs * 1000000ull;
+        CHECK(due() && !d.timeout_cqe);
+        CHECK(d.timeout_info == ((1ull << 40) | (uint64_t(io_slots_test) << 32) | 14u));
+        if (io_slots_test == 14) CHECK(d.timeout_info == 1159641169934ull);
+        if (io_slots_test == 4) CHECK(d.timeout_info == 1116691496974ull);
+        printf("PASS write deadline with %u pending and 14 later successes, timeout %llu\n",
+               io_slots_test, d.timeout_info);
+        for (unsigned i = 0; i < io_slots_test; ++i) {
+            complete(d.io_slots[i].tag);
+            CHECK(all[i].pending == 1 && !all[i].failed);
+        }
+        CHECK(!due() && !d.slot_mask && !d.timeout_info);
+    }
+    const auto old = post();
+    complete(old);
+    // Repeat a retired tag before the next request. The old sticky flag
+    // remains set. No mismatches belong to the subsequent attempt.
+    complete(old);
+    CHECK(d.unmatched);
+    auto pending = post();
+    auto progress = [&] {
+        for (unsigned i = 0; i < 15679; ++i) {
+            auto id = post();
+            CHECK(id != pending);
+            complete(id);
+        }
+        CHECK(d.slot_mask == 1 && ongoing.pending == 2);
+        test_clock += kIoTimeoutMs * 1000000ull;
+        CHECK(due() && d.timeout_info == 565153271659839ull);
+    };
+    progress();
+    CHECK(!d.timeout_cqe);
+    complete(pending);
+    // An unexpected generation DURING the read yields the exact same old
+    // summary. Count one mismatch, same slot, active, one-bit difference.
+    pending = post();
+    const uint16_t changed = pending ^ 0x4000u;
+    complete(changed);
+    progress();
+    CHECK(d.timeout_cqe == ((1ull << 24) | (1ull << 54) | (1ull << 58) | (1ull << 60)));
+    complete(pending);
+    // A repeat of the retired tag appears after two other completions.
+    const auto fresh = post();
+    CHECK(fresh != pending);
+    complete(post());
+    const auto retired = post();
+    complete(retired);
+    complete(retired);
+    test_clock += kIoTimeoutMs * 1000000ull;
+    CHECK(due() && d.timeout_cqe == (2u | (1ull << 24) | (1ull << 55)));
+    // A second read sees a changed tag. Preserve the active request.
+    {
+        IrqLock held(d);
+        pr::Completion observed{0, 0, uint16_t(q.depth), 7, fresh, 0};
+        note_mismatch_locked(d, observed, changed, 3);
+    }
+    test_clock += 1;
+    CHECK(due() && d.slot_mask == 1 && ongoing.pending == 2);
+    CHECK(uint8_t(d.timeout_cqe >> 24) == 2 && uint16_t(d.timeout_cqe >> 32) == 0x8001);
+    CHECK(((d.timeout_cqe >> 48) & 1) && ((d.timeout_cqe >> 56) & 3) == 3 && (d.timeout_cqe >> 61) == 1);
+    for (unsigned i = 0; i < 300; ++i) complete(0);
+    CHECK(due() && uint8_t(d.timeout_cqe >> 24) == 255);
+    complete(fresh);
+    CHECK(!due() && !d.timeout_cqe && !d.slot_mask && ongoing.pending == 1);
+    if (confirm) {
+        // Force DMA word sequences through the real CQ consumer. A correct
+        // later pair can replace an unstable sample, never the ID check.
+        const auto word = [&](uint16_t tag) { return uint32_t(tag) | (uint32_t(phase) << 16); };
+        auto stage = [&](uint16_t tag) {
+            cq[head] = {0, 0, q.cursor.tail, 1, tag, uint16_t(phase)};
+            CHECK(CqeWord{}(cq[head]) == word(tag));
+        };
+        const auto inject = [&](std::initializer_list<uint32_t> script, bool advance) {
+            IrqLock held(d);
+            auto next = script.begin();
+            reap_io_cq_locked(d, [&](const volatile pr::Completion &e) {
+                if (&e != cq + head) return CqeWord{}(e);
+                CHECK(next != script.end());
+                return *next++;
+            });
+            CHECK(next == script.end());
+            if (advance && ++head == q.depth) { head = 0; phase = !phase; }
+            CHECK(q.cursor.head == head && q.cursor.phase == phase);
+            CHECK(d.bar0.rd32(pr::doorbell(1, pr::Queue::completion, 4)) == head);
+        };
+        auto id = post();
+        stage(id);
+        inject({word(id) ^ 0x10000u}, false);
+        CHECK(ongoing.pending == 2 && !d.cqe_events);
+        inject({word(id) ^ 0x100u, word(id), word(id)}, true);
+        CHECK(ongoing.pending == 1 && d.cqe_events == 2 && !d.slot_mask);
+        id = post();
+        stage(id);
+        inject({word(id), word(id) ^ 0x10000u, word(id) ^ 0x10000u}, false);
+        CHECK(d.deferred_cqe);
+        inject({word(id), word(id) ^ 0x200u, word(id) ^ 0x400u}, false);
+        CHECK(ongoing.pending == 2 && d.cqe_events == (2ull << 32 | 6u));
+        cq[head].queue = 0;
+        inject({word(id), word(id)}, false);
+        // Starting a locked poll must not disable validation for a deferred
+        // entry, or retain the lock needed by the watchdog. No command posts.
+        IOLock admin;
+        d.lock = &admin;
+        d.info.sector_bytes = 512;
+        auto *saved = g_nvme;
+        g_nvme = &d;
+        const auto tail = q.cursor.tail;
+        CHECK(polled::start(nullptr, polled::kFlush, 0, 0, 0, {}) == kIOReturnIOError);
+        CHECK(d.deferred_cqe && !d.polled_id && !polled::g.busy && !locked && q.cursor.tail == tail);
+        g_nvme = saved;
+        cq[head].queue = 1;
+        cq[head].submission_head = uint16_t(q.depth);
+        inject({word(id), word(id)}, false);
+        test_clock += kIoTimeoutMs * 1000000ull;
+        CHECK(due() && (d.timeout_cqe & (1ull << 48)) && d.slot_mask == 1 && ongoing.pending == 2);
+        CHECK(!(d.timeout_cqe & ((1ull << 55) | (1ull << 60))));
+        // A corrected entry with no IRQ is found at the next watchdog reap.
+        complete(id, false);
+        CHECK(!due() && !d.timeout_cqe && ongoing.pending == 1);
+        CHECK(!d.deferred_cqe && !d.slot_mask && q.cursor.head == head && q.cursor.phase == phase);
+        id = post();
+        const uint16_t wrong = id ^ 0x100u;
+        stage(wrong);
+        inject({word(id), word(wrong), word(wrong)}, true);
+        test_clock += kIoTimeoutMs * 1000000ull;
+        CHECK(due() && (d.timeout_cqe & (1ull << 58)) && d.slot_mask == 1 && ongoing.pending == 2);
+        complete(id);
+        CHECK(!due() && ongoing.pending == 1);
+        // A later matching error pair must not be reported as success.
+        id = post();
+        stage(id);
+        const uint32_t error = word(id) | 0x80020000u;
+        cq[head].status = uint16_t(error >> 16);
+        inject({word(id), error, error}, true);
+        CHECK(ongoing.failed && ongoing.pending == 1 && !d.slot_mask && d.io_errors == 1);
+        // The active poller must retain its old progress behavior.
+        d.polled_id = 0x8123;
+        stage(d.polled_id);
+        inject({}, true);
+        CHECK(d.polled_ready && d.polled_result == pr::Outcome::success);
+        d.polled_id = 0;
+        Diagnostics diag{};
+        publish_samples(&diag, d);
+        CHECK(diag.samples == (2ull << 32 | 11u));
+        d.deferred_cqe = true;
+        set_io_online(d, false);
+        CHECK(!d.deferred_cqe);
+        puts("PASS NVMe stable CQE, disagreement, persistent mismatch, phase, queue, head and locked poller");
+    }
+    test_clock = 0;
+    puts("PASS NVMe per-attempt completion history, two 15679-command runs, timer poll, status and saturation");
 }
 
 static void smart_time() {
@@ -751,6 +1060,7 @@ static void smart_time() {
     platform::ScopedIoLock guard(driver->lock);
     g_prov_inst = driver->provider;
     CHECK(sample_health_locked(*driver, 1000000));
+    CHECK(drive->samples == uint64_t(driver->confirm_cqe));
     const uint64_t measured = drive->smart_us;
     CHECK(measured && drive->smart_queries == 1);
     CHECK(sample_health_locked(*driver, 1000000));
@@ -790,8 +1100,9 @@ static void one_thread() {
     drive->most = 0;
     drive->stalled = true;
     std::thread large([] { read_ok(0, 32768, 4); });
-    settle(NvmeDriver::kRequestDepth);
+    settle(io_slots_test == 4 ? 3 : NvmeDriver::kRequestDepth);
     auto small = start(8, 8, false);
+    if (io_slots_test == 4) settle(4);
     drive->stalled = false;
     CHECK(wait(*small).status == kIOReturnSuccess && holds(*small, 4));
     end(std::move(small));
@@ -843,11 +1154,11 @@ static void failure_in_a_queue() {
     {
         IrqLock held(d);
         failing.failed = true;
-        free_slot_locked(d, uint32_t(slots[5]));
+        free_slot_locked(d, uint32_t(slots.back()));
     }
     first.join();
     for (int tries = 0; got == -2 && tries < 2000; ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    CHECK(got == slots[5]);
+    CHECK(got == slots.back());
     second.join();
     IrqLock held(d);
     for (int slot : slots) free_slot_locked(d, uint32_t(slot));
@@ -1000,13 +1311,64 @@ static void poll_completions() {
     end(std::move(earlier));
 }
 
+static void root_observation() {
+    // This fake root port has no writes and refuses downstream ECAM accesses.
+    struct Port {
+        uint32_t first = 0, second = 0, axi = 0x6fff, ctrl = 32;
+        mutable unsigned reads{};
+        uint32_t rd32(uint32_t off) const {
+            ++reads;
+            switch (off) {
+                case 0x416c: return axi;
+                case 0x40a0: return ctrl;
+                case 0xb4: return 0x00010100;
+                case 0xbc: return 0x20120002;
+                case 0x100: return first;
+                case 0x180: return second;
+                case 0x184: return 0x00100000;
+                case 0x190: return 0x00000040;
+                case 0xffc: return 0x00010001;
+                default: abort();
+            }
+        }
+    } rc;
+    CHECK(bridge_sample(rc, 0x80) == 0x800000);
+    CHECK(bridge_sample(rc, UINT32_MAX) == 0xff0000);
+    CHECK(root_status(rc, 0x10).port == UINT64_MAX && !rc.reads);
+    CHECK(bridge_sample(rc, 0xb0) == 0xb0efff);
+    rc.axi = 15;
+    rc.ctrl = 0;
+    CHECK(bridge_sample(rc, 0xb0) == 0xb0800f);
+    rc.axi = UINT32_MAX;
+    CHECK(bridge_sample(rc, 0xb0) == 0xb00000);
+    for (auto h : {0u, 0xffffffffu, 0x00000001u, 0x00110003u, 0xffc10003u, 0x10010003u}) {
+        rc.first = h;
+        rc.reads = 0;
+        CHECK(root_status(rc, 0xb0).aer == UINT64_MAX && rc.reads <= 10);
+    }
+    rc.first = 0x18010003;
+    rc.second = 0x00020001;
+    auto info = root_status(rc, 0xb0);
+    CHECK(info.port == 0x0001010020120002ull && info.aer == 0x0010000000000040ull);
+    puts("PASS PCIe1 root link and AXI samples, AER capability traversal and missing data");
+}
+
 int main(int argc, char **argv) {
-    if (argc != 1) {
-        CHECK(argc == 2 && !strcmp(argv[1], "--compact"));
+    root_observation();
+    int arg = 1;
+    if (arg < argc && !strcmp(argv[arg], "--compact")) {
+        ++arg;
         io_depth_test = 16;
         io_slots_test = 14;
     }
+    if (arg < argc && !strcmp(argv[arg], "--slots4")) {
+        ++arg;
+        io_slots_test = 4;
+    }
+    CHECK(arg == argc);
     printf("Testing IO queue depth %u with %u asynchronous slots\n", io_depth_test, io_slots_test);
+    completion_history(false);
+    completion_history(true);
     hmb_disabled = true;
     startup_offer(0);
     hmb_disabled = false;
@@ -1017,6 +1379,7 @@ int main(int argc, char **argv) {
     smart_time();
     partial_timeout(1);
     partial_timeout(2);
+    if (driver->confirm_cqe) deferred_reset();
     boot(131072);
     poll_completions();
     puts("PASS NVMe timeout progress, stale CID, direct-poll discard and cached SMART timing");
@@ -1026,7 +1389,7 @@ int main(int argc, char **argv) {
         storm(8, 25);
         boot(most);
         storm(48, 6);
-        CHECK(drive->most > 8 && drive->most <= io_slots_test);
+        CHECK(drive->most > (io_slots_test == 4 ? 2u : 8u) && drive->most <= io_slots_test);
     }
     boot(131072);
     one_thread();
@@ -1053,6 +1416,7 @@ int main(int argc, char **argv) {
     boot(131072);
     lost_interrupt();
     fatal_status();
+    recovery_config();
     recovery_stage(0, 0);
     recovery_stage(2, 0);
     recovery_stage(3, 1);

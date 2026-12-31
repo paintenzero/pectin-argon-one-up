@@ -12,6 +12,12 @@ For 2:1 420v and x420 presentation the GPU can interpolate both chroma channels 
 
 The [renderer test](../tests/graphics/test_mfws.c) checks both sides of the coordinate boundary and the zero-edge rounding case. On the laptop, include stacked translucent windows, off-centre text and a second display in the visual checks. Compare rendered bytes before comparing GPU times.
 
+### Integral BGRA window copies
+
+For an existing pixel-aligned BGRA copy the renderer can send the last readable byte offset, pitch and translation bias as three fragment uniforms. Each draw supplies its own values. The fragment program uses pixel coordinates, so it can omit interpolation of attributes it does not read. The bounds in `mfws_plan_bgra_copy` limit the row and pitch for the multiply. The final byte offset still uses 32-bit arithmetic and the original upper bound.
+
+Rebuild both architecture libraries and all graphics test objects together when changing the internal `mf_draw` layout. Check integer positions, negative offsets, row padding, partially clipped windows, premultiplied and opaque pixels, and repeated draws with different pitches. A fractional translation must retain the filtered route. Compare private target bytes before timing the paths. In a multiple-display test, a pair of finished image buffers measures rendering work. Use per-display presentation counters to measure how often either screen actually updates.
+
 ### Scanout tile size
 
 The compositor can use 64 × 32 single-buffer tiles for selected full-screen filtered draws to a 1920 × 1200 or 1920 × 1080 BGRA8 target. It makes the decision only after accepting a full second store. A single-store job, a partial copy, a merged pass, multisampling or an unmatched binning configuration keeps the original tile geometry. The preferred cases are large scaled or translucent BGRA windows and 2:1 4K Main 10 video with at most one control overlay.

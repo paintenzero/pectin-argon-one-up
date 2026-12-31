@@ -779,6 +779,10 @@ struct mf_draw {
    /* occlusion query: the GPU adds the samples that pass to this 32-bit counter (NULL: not counted) */
    struct mf_bo *counter_bo;
    uint32_t counter_offset;
+   /* Inline constants for fragment shaders with fixed load_uniform offsets.
+    * Copied to the command list during mf_job_draw. Zero count disables them. */
+   uint32_t fragment_words[3];
+   uint32_t fragment_count;
 };
 
 /* General pipeline for mf_job_begin_targets passes: 'nrt' colour targets of
@@ -943,6 +947,8 @@ struct mf_cl_stats {
    /* addresses the generic tile lists load from and store to, in order */
    uint32_t loads, stores;
    uint32_t load_addr[8], store_addr[8];
+   /* Last fragment program, in command order. Record the uniform prefix. */
+   uint32_t fragment_varyings, fragment_words[16];
 };
 uint32_t mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
                             struct mf_bo *const *bos, uint32_t bo_count,

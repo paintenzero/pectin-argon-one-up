@@ -1023,7 +1023,7 @@ const char *bring_up() noexcept {
     const bool ready = g.interrupt_page.alloc(InterruptMemory::bytes, 4096, 0xffffffff);
     const bool controls = g.control_page.alloc(ControlMemory::bytes, 4096, 0xffffffff);
     if (module) {
-        kpi_IORegistryEntry_setPropStr(controller, "OneUpRelease", "v19-pair14");
+        kpi_IORegistryEntry_setPropStr(controller, "OneUpRelease", "v20-pair15");
         // The CM5 host retains power in state 1. Let AppleUSBHostPort
         // propagate suspend to the hub instead of tearing down every child.
         kpi_IORegistryEntry_setPropBool(controller, "kUSBSleepSupported", true);

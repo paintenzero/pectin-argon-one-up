@@ -1088,6 +1088,13 @@ write_uniforms(struct draw_ctx *dc, const struct mf_shader *sh, struct mf_addr *
       case QUNIFORM_CONSTANT:
          mf_cl_u32(cl, data);
          break;
+      case QUNIFORM_UNIFORM:
+         /* The compiler indexes this stream in 32-bit words. */
+         if (sh != &dc->draw->pipeline->fs || data >= dc->draw->fragment_count ||
+             data >= sizeof(dc->draw->fragment_words) / sizeof(dc->draw->fragment_words[0]))
+            return false;
+         mf_cl_u32(cl, dc->draw->fragment_words[data]);
+         break;
       case QUNIFORM_BLEND_CONSTANT_R:
       case QUNIFORM_BLEND_CONSTANT_G:
       case QUNIFORM_BLEND_CONSTANT_B:
