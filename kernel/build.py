@@ -58,7 +58,8 @@ def prepare_kernel(source, mac, reference, platform):
     with output_file(reference) as before, output_file(platform) as after:
         before.write(image)
         linked.bind(image)
-        usb_serial.add(image, mac, translate)
+        if mac is not None:
+            usb_serial.add(image, mac, translate)
         after.write(image)
     return linked
 
@@ -74,9 +75,20 @@ def main():
     source = (APPLE / "vma2_raw.img").read_bytes()
     if hashlib.sha256(source).hexdigest() != "b9dd1cdf46a499b43fbd2a304ee0da2a2311bfbde5f7bc7bd1cf1e3b9c4b8142":
         raise ValueError("Expected the unpacked 26B131 vma2 kernelcache")
-    mac = (APPLE / "mac_raw.img").read_bytes()
-    if hashlib.sha256(mac).hexdigest() != usb_serial.MAC_SHA256:
-        raise ValueError("Expected the unpacked 26B131 kernelcache of a Mac17,7")
+    # mac_raw.img (the Mac17,7 kernelcache) only feeds the optional Apple USB-serial
+    # drivers (/dev/cu.usbmodem*). ONE UP core hardware does not use them, and the
+    # 26B131 IPSW that produces it is large. Make it optional: build without USB-serial
+    # when it is absent, and include it automatically once it is supplied.
+    mac_path = APPLE / "mac_raw.img"
+    if mac_path.is_file():
+        mac = mac_path.read_bytes()
+        if hashlib.sha256(mac).hexdigest() != usb_serial.MAC_SHA256:
+            raise ValueError("Expected the unpacked 26B131 kernelcache of a Mac17,7")
+    else:
+        mac = None
+        print("WARNING: apple/mac_raw.img is missing; building WITHOUT the Apple USB-serial "
+              "drivers (/dev/cu.usbmodem*). ONE UP core hardware is unaffected. Supply the "
+              "26B131 IPSW and re-run tools/prepare to include them.")
     subprocess.run(["codesign", "--verify", "--strict", "--all-architectures", BUNDLE], check=True)
     WORK.mkdir(parents=True, exist_ok=True)
     BOOT.mkdir(exist_ok=True)
