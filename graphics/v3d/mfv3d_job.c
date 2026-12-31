@@ -605,6 +605,7 @@ mf_miptree_layout(struct mf_miptree *mt, uint32_t width, uint32_t height, enum m
    for (uint32_t i = 0; i < levels; i++)
       mt->slice[i].offset += shift;
    mt->size = offset + shift;
+   mt->layer_stride = ALIGN_U(mt->size, 64u);
    return true;
 }
 
@@ -1061,7 +1062,7 @@ mf_job_draw_new_bos(const struct mf_job *job, const struct mf_draw *draw)
          note_bo(&nb, draw->textures[t].surface->bo);
    for (uint32_t i = 0; i < p->num_vattrs; i++) {
       const uint8_t vbslot = draw->attr_vb[i];
-      note_bo(&nb, (vbslot >= 1 && vbslot <= 4) ? draw->extra_vbs[vbslot - 1].bo : draw->vb.bo);
+      note_bo(&nb, vbslot ? draw->extra_vbs[vbslot - 1].bo : draw->vb.bo);
    }
    note_bo(&nb, draw->vb.bo);
    note_bo(&nb, draw->index_bo);
@@ -1256,7 +1257,8 @@ emit_texture_state(struct draw_ctx *dc, uint32_t unit)
       case MF_FORMAT_D16:      tex.texture_type = TEXTURE_DATA_FORMAT_DEPTH_COMP16; break;
       default:                 tex.texture_type = other_texture_type(s->format); break;
       }
-      tex.image_depth = 1;
+      tex.image_depth = s->layer_stride ? 6 : 1;
+      tex.array_stride_64_byte_aligned = s->layer_stride / 64;
       tex.image_width = s->width;
       tex.image_height = s->height;
       tex.texture_base_pointer = mf_addr(s->bo, s->offset);
@@ -1621,8 +1623,7 @@ mf_job_draw(struct mf_job *job, const struct mf_draw *draw)
          continue;
       }
       const uint8_t vbslot = draw->attr_vb[i];
-      const struct mf_vertex_buffer *vb =
-         (vbslot >= 1 && vbslot <= 4) ? &draw->extra_vbs[vbslot - 1] : &draw->vb;
+      const struct mf_vertex_buffer *vb = vbslot ? &draw->extra_vbs[vbslot - 1] : &draw->vb;
       if (vb->bo)
          mf_job_add_bo(job, vb->bo);
       mf_cl_emit_struct(ind, GL_SHADER_STATE_ATTRIBUTE_RECORD, attr) {

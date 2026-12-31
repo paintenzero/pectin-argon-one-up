@@ -222,6 +222,7 @@ struct DriverState {
     uint32_t tx_restarts;  /* starts the GEM missed (tx_lock) */
     IOSimpleLock *irq_lock;
     IOLock *rx_lock;       /* one reader of the receive ring at a time */
+    bool resume;           /* the engines ran before sleep (tx_lock) */
     bool rx_polled;        /* XNU polls the receive ring and its interrupts stay off (rx_lock) */
     bool irq_pending;      /* the GEM interrupted since the worker last armed it (irq_lock) */
     bool asleep;           /* the GEM only looks for magic packets (written under irq_lock) */
@@ -762,6 +763,51 @@ uint32_t reclaim_tx_locked() noexcept {
     return total;
 }
 
+/* Halt the GEM with MDIO management enabled, and give it its clocks. */
+void quiet_gem() noexcept {
+    g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrClrstat);
+    g_drv->mmio.wr32(kRegIdr, 0xFFFFFFFFu);
+    (void)g_drv->mmio.rd32(kRegIsr);
+    g_drv->mmio.wr32(kRegTsr, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegRsr, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
+    g_drv->mmio.wr32(kRegNcfgr, gem::mdc_div96);
+    /* RP1 clk_eth (RGMII TXC) + clk_eth_tsu */
+    rp1_eth_clocks_setup();
+}
+
+/* DMA setup, rings and address filter. */
+void program_gem() noexcept {
+    /* Program RP1 line-rate AXI pipelining (rp1.dtsi: ar2r=8, aw2w=8, aw2b_fill=1) & DMACFG BEFORE ring bases! */
+    g_drv->mmio.wr32(kRegAmp, 0x00010808u);
+    const uint32_t dcfg6 = g_drv->mmio.rd32(kRegDcfg6);
+    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgTxcoen | kDmacfgRxbs2k;
+    if ((dcfg6 & (1u << 23)) != 0u) dmacfg |= kDmacfgAddr64;
+    g_drv->mmio.wr32(kRegDmacfg, dmacfg);
+
+    const auto rx = to_rp1_dma(g_drv->physical[gem::receive]);
+    const auto tx = to_rp1_dma(g_drv->physical[gem::transmit]);
+    gem::program_queues(g_drv->mmio, rx, tx, to_rp1_dma(g_drv->physical[gem::parked]), dcfg6);
+    klog("[pectin:ethernet] Rings rx_dma=0x%llx tx_dma=0x%llx DMACFG=0x%08x\n",
+         static_cast<unsigned long long>(rx), static_cast<unsigned long long>(tx), dmacfg);
+
+    /* Program MAC address & multicast hash filter */
+    write_mac_hw(g_drv->mac);
+    g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
+    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
+}
+
+void wake_worker(DriverState &d) noexcept {
+    if (!d.irq_lock) return;
+    const bool prev = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(d.irq_lock);
+    d.irq_pending = true;
+    kpi_IOSimpleLockUnlock(d.irq_lock);
+    kpi_ml_set_interrupts_enabled(prev);
+    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
+}
+
 struct InputBatch {
     DriverState &driver;
     mbuf_t first = nullptr, last = nullptr;
@@ -1014,6 +1060,34 @@ void shutdown() noexcept {
     stop_engines_locked(*g_drv);
 }
 
+void system_sleep() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    kpi_IOLockLock(d.tx_lock);
+    kpi_IOLockLock(d.rx_lock);
+    d.resume = d.running;
+    stop_engines_locked(d);
+}
+
+// Set the controller and the PHY up again with empty rings. Frames that were
+// still queued are lost. The worker reports the new link.
+void system_wake() noexcept {
+    if (!g_drv || !g_drv->online) return;
+    auto &d = *g_drv;
+    quiet_gem();
+    (void)phy_hw_reset();
+    if (const auto id = phy_wait_id(); id != 0xFFFFFFFFu && id) phy_configure();
+    program_gem();
+    apply_mac_link_config(d.speed_mbps, d.full_duplex, d.promisc);
+    if (d.resume) start_engines_locked(d);
+    const bool stalled = d.tx_stalled;
+    d.tx_stalled = false;
+    kpi_IOLockUnlock(d.rx_lock);
+    kpi_IOLockUnlock(d.tx_lock);
+    wake_worker(d);
+    if (stalled) kpi_ifnet_start(d.ifp);
+}
+
 namespace {
 
 void configure_interface(DriverState &d, ifnet_t interface) noexcept {
@@ -1125,16 +1199,6 @@ bool route_interrupt(DriverState &d) noexcept {
         return false;
     }
     return true;   // the interrupt keeps its reference to the nub
-}
-
-void wake_worker(DriverState &d) noexcept {
-    if (!d.irq_lock) return;
-    const bool prev = kpi_ml_set_interrupts_enabled(false);
-    kpi_IOSimpleLockLock(d.irq_lock);
-    d.irq_pending = true;
-    kpi_IOSimpleLockUnlock(d.irq_lock);
-    kpi_ml_set_interrupts_enabled(prev);
-    (void)kpi_thread_wakeup_prim(&d.irq_pending, true, kThreadAwakened);
 }
 
 bool rings_have_work(const DriverState &d) noexcept {
@@ -1450,17 +1514,8 @@ bool register_ethernet() noexcept {
      * -> RC_BAR4 64 GiB @ 0x10_0000_0000 -> Host 0x0), eliminating the 0x80000000..0xBFFFFFFF hole! */
     g_drv->dma_hi_mask = 0x1000000000ULL;
 
-    /* Halt GEM cleanly, keep MDIO management enabled */
-    g_drv->mmio.wr32(kRegNcr, kNcrMpe | kNcrClrstat);
-    g_drv->mmio.wr32(kRegIdr, 0xFFFFFFFFu);
-    (void)g_drv->mmio.rd32(kRegIsr);
-    g_drv->mmio.wr32(kRegTsr, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegRsr, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegUsrio, 1u); /* RGMII */
-    g_drv->mmio.wr32(kRegNcfgr, gem::mdc_div96);
-
-    /* RP1 clk_eth (RGMII TXC) + clk_eth_tsu, then pulse the PHY reset line like Linux does */
-    rp1_eth_clocks_setup();
+    /* Halt the GEM, then pulse the PHY reset line like Linux does */
+    quiet_gem();
     const uint32_t id_before = (static_cast<uint32_t>(mdio_read(g_phy_addr, kMiiPhyId1) & 0xFFFF) << 16) |
                                static_cast<uint32_t>(mdio_read(g_phy_addr, kMiiPhyId2) & 0xFFFF);
     (void)phy_hw_reset();
@@ -1485,23 +1540,7 @@ bool register_ethernet() noexcept {
         return false;
     }
 
-    /* Program RP1 line-rate AXI pipelining (rp1.dtsi: ar2r=8, aw2w=8, aw2b_fill=1) & DMACFG BEFORE ring bases! */
-    g_drv->mmio.wr32(kRegAmp, 0x00010808u);
-    uint32_t dmacfg = kDmacfgFbldo16 | kDmacfgRxbms3 | kDmacfgTxpbms | kDmacfgTxcoen | kDmacfgRxbs2k;
-    if ((dcfg6 & (1u << 23)) != 0u) dmacfg |= kDmacfgAddr64;
-    g_drv->mmio.wr32(kRegDmacfg, dmacfg);
-
-    const auto rx = to_rp1_dma(g_drv->physical[gem::receive]);
-    const auto tx = to_rp1_dma(g_drv->physical[gem::transmit]);
-    gem::program_queues(g_drv->mmio, rx, tx, to_rp1_dma(g_drv->physical[gem::parked]), dcfg6);
-    klog("[pectin:ethernet] Rings rx_dma=0x%llx tx_dma=0x%llx DMACFG=0x%08x\n",
-         static_cast<unsigned long long>(rx), static_cast<unsigned long long>(tx), dmacfg);
-
-    /* Program MAC address & multicast hash filter */
-    write_mac_hw(g_drv->mac);
-    g_drv->mmio.wr32(kRegHrb, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegHrt, 0xFFFFFFFFu);
-    g_drv->mmio.wr32(kRegJml, gem::jumbo_length);
+    program_gem();
 
     /* Configure GEM_NCFGR for 1000FD until the PHY reports the real result. Autoneg was just
      * restarted in phy_configure(), so the link is normally still down here; the worker

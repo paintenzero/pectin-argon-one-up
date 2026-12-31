@@ -1353,6 +1353,50 @@ static void root_observation() {
     puts("PASS PCIe1 root link and AXI samples, AER capability traversal and missing data");
 }
 
+// The machine sleeps while the drive is busy. Commands at the drive finish first, also when that takes a
+// reset. The rest goes on after the drive has lost its power and is back, or fails if it isn't.
+static void sleep(bool hangs, bool back) {
+    write_ok(0, 4096, 1);
+    const unsigned before = drive->writes;
+    drive->stalled = true;
+    std::vector<std::unique_ptr<Io>> all;
+    // Only as many commands as the drive has slots can be in flight at once. The
+    // default keeps the full sixteen; the reduced-slot experiment modes (and the
+    // laptop's four-slot configuration) test the same path with fewer.
+    const unsigned batch = io_slots_test < 16 ? io_slots_test : 16;
+    for (unsigned i = 0; i < batch; ++i) all.push_back(start(i * 64, 64, true, 16384, 0, 7));
+    std::atomic<bool> held{false}, wake{false};
+    std::thread machine([&] {
+        CHECK(hold_requests(*driver));
+        held = true;
+        while (!wake) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        release_requests(*driver, back);
+    });
+    real_sleep(1000000000ull);
+    CHECK(!held && !(drive->reg(pr::config) >> 14 & 3));
+    if (hangs) while (!driver->resets) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    drive->stalled = false;
+    while (!held) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    CHECK((drive->reg(pr::config) >> 14 & 3) == 1 && drive->writes == before + batch && !driver->slot_mask);
+
+    drive->reg(pr::config) = 0;                  // the power is off
+    const uint64_t commands = drive->commands;
+    std::unique_ptr<Io> late;
+    std::thread program([&] { late = start(64, 64, false); });
+    real_sleep(40000000000ull);                  // longer than any command may take
+    CHECK(drive->commands == commands);
+    wake = true;
+    machine.join();
+    program.join();
+    CHECK(wait(*late).status == (back ? kIOReturnSuccess : kIOReturnIOError));
+    CHECK(driver->online == back && driver->resets == unsigned(hangs) && !drive->dma_errors);
+    if (back) CHECK(holds(*late, 7));
+    end(std::move(late));
+    for (auto &io : all) CHECK(wait(*io).status == kIOReturnSuccess);
+    for (auto &io : all) end(std::move(io));
+}
+
+
 int main(int argc, char **argv) {
     root_observation();
     int arg = 1;
@@ -1399,6 +1443,10 @@ int main(int argc, char **argv) {
     failure_in_a_queue();
     boot(131072);
     shutdown();
+    for (const auto &[hangs, back] : {std::pair{false, true}, {true, true}, {false, false}}) {
+        boot(131072);
+        sleep(hangs, back);
+    }
     boot(131072);
     closed(false);
     for (unsigned i = 0; i < 20; ++i) {
@@ -1427,7 +1475,7 @@ int main(int argc, char **argv) {
     puts("PASS NVMe recovery telemetry, timeout and fatal triggers, both READY waits, queue and HMB failures");
     drive->quit = true;
     drive->thread.join();
-    puts("PASS NVMe reads, writes, flushes and TRIM against a model drive: many threads, many requests from one thread, errors, hangs, resets, a dead drive, lost interrupts and shutdown");
+    puts("PASS NVMe reads, writes, flushes and TRIM against a model drive: many threads, many requests from one thread, errors, hangs, resets, a dead drive, lost interrupts, shutdown and sleep");
     fflush(stdout);
     _Exit(0);
 }

@@ -90,7 +90,7 @@ class BindingTests(unittest.TestCase):
             "kSlotPadGetReport": 286, "kSlotPadSetReport": 287,
             "kSlotPadLocation": 296, "kSlotPadInterval": 302,
         })
-        self.assertEqual(len(values), 205)
+        self.assertEqual(len(values), 204)
         stubs = abi.link_addresses(None)
         self.assertEqual(len(set(stubs.values())), len(stubs))
         for name, (_, real) in abi.PROFILE["private"].items():

@@ -3,7 +3,9 @@
   "private": {
     "kpi_IODMACommand_setSpecification": ["__TEXT_EXEC", "0xfffffe000a73a688"],
     "kpi_clock_initialize_calendar": ["__TEXT_EXEC", "0xfffffe0009f1e070"],
-    "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"]
+    "kpi_OSKext_sKextLock": ["__DATA", "0xfffffe000ac7cb08"],
+    "kpi_gPanicBase": ["__DATA", "0xfffffe000ac35800"],
+    "kpi_gPanicSize": ["__DATA", "0xfffffe000ac35978"]
   },
   "sysctls": {
     "kpi_pl031_sysctl_monotonicclock": ["0xfffffe000ad14950", "monotonicclock",
@@ -96,15 +98,12 @@
         "kSlotUsbReqSetStatus": [56, "__ZN17AppleUSBIORequest9setStatusEi"],
         "kSlotUsbReqSetBytesTransferred": [57, "__ZN17AppleUSBIORequest19setBytesTransferredEj"],
         "kSlotUsbReqSetTimeStamp": [58, "__ZN17AppleUSBIORequest12setTimeStampEy"],
-        "kSlotUsbReqGetDevice": [75, "__ZNK17AppleUSBIORequest9getDeviceEv"],
         "kSlotUsbReqGetPipe": [76, "__ZNK17AppleUSBIORequest7getPipeEv"]
       }
     },
     "__ZTV12AppleUSBVHCI": {
       "count": 396,
       "methods": {
-        "kSlotUsbHcCreateDevice": [297, "__ZN12AppleUSBVHCI12createDeviceE31tInternalUSBHostConnectionSpeedjj"],
-        "kSlotUsbHcDestroyDevice": [298, "__ZN12AppleUSBVHCI13destroyDeviceEP15IOUSBHostDevice"],
         "kSlotUsbHcCreatePipeGated": [322, "__ZN12AppleUSBVHCI15createPipeGatedEPN22AppleUSBHostController14CreatePipeArgsERP13IOUSBHostPipe"],
         "kSlotUsbHcIoGated": [323, "__ZN12AppleUSBVHCI7ioGatedEP19AppleUSBHostRequest"],
         "kSlotUsbHcAbortPipeGated": [324, "__ZN12AppleUSBVHCI14abortPipeGatedEP13IOUSBHostPipeiP9IOService"],
@@ -295,12 +294,14 @@
         "kSlotSystemWillShutdown": [135, "__ZN9IOService18systemWillShutdownEj"],
         "kSlotSetAggressiveness": [254, "__ZN9IOService17setAggressivenessEmm"],
         "kSlotSetPowerState": [259, "__ZN9IOService13setPowerStateEmPS_"],
+        "kSlotMaxCapabilityForDomainState": [260, "__ZN9IOService27maxCapabilityForDomainStateEm"],
         "kSlotUpdateReport": [138, "__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_"],
         "kSlotStart": [190, "__ZN9IOService5startEPS_"],
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],
         "kSlotMatchPropertyTableScore": [205, "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"],
         "kSlotMatchPropertyTable": [206, "__ZN9IOService18matchPropertyTableEP12OSDictionary"],
         "kSlotGetWorkLoop": [215, "__ZNK9IOService11getWorkLoopEv"],
+        "kSlotCallPlatformFunction": [221, "__ZN9IOService20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_"],
         "kSlotNewUserClient5": [244, "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"],
         "kSlotNewUserClient4": [245, "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"]
       }

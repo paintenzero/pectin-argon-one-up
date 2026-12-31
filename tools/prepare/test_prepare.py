@@ -31,7 +31,7 @@ class Tests(unittest.TestCase):
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
                      "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
-                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo"):
+                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo", "overlays/vc4-kms-dsi-generic.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
@@ -105,7 +105,7 @@ class Tests(unittest.TestCase):
     def test_app_cryptex_uses_manifest_digest(self):
         with tempfile.TemporaryDirectory() as d, zipfile.ZipFile(io.BytesIO(), "w") as archive:
             manifest = {}
-            for key in [*restore.CACHES, "KernelCache", "DeviceTree", "Cryptex1,AppOS"]:
+            for key in [*restore.CACHES, "KernelCache", "MacKernelCache", "DeviceTree", "Cryptex1,AppOS"]:
                 path = f"component-{len(manifest)}"
                 archive.writestr(path, key.encode())
                 manifest[key] = {"Info": {"Path": path}, "Digest": hashlib.sha384(key.encode()).digest()}

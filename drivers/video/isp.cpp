@@ -12,7 +12,8 @@ constexpr uint64_t limit_ns=500000000ull;           // a 4K picture needs about 
 enum Reg : uint32_t {
     version=0x0, control=0x4, tile_address=0x8, status=0x10, batch=0x14, irq_enable=0x18, irq_status=0x1c, axi=0x20,
     input_address=0x40, other_address=0x58, output_address=0x78, last_address=0xa8,
-    bayer_enable=0xb0, rgb_enable=0xb4, input_size=0xbc, input_format=0xc0, input_stride=0xc4,
+    bayer_enable=0xb0, rgb_enable=0xb4, color_order=0xb8, input_size=0xbc, input_format=0xc0, input_stride=0xc4,
+    black_level=0x11c, white_balance=0x1260, demosaic=0x14c4, color_matrix=0x14c8, gamma_curve=0x161c, video_matrix=0x171c,
     downscale1=0x1764, recip1=0x1768,
     resample1=0x1830, taps1=0x1834,
     output_size=0x18f4, output_format=0x18f8, output_stride=0x18fc, output_transform=0x1904, output_clip=0x1908
@@ -34,6 +35,14 @@ constexpr uint32_t middle(unsigned n) noexcept {
 static_assert(taps1+16u*12u==output_size);
 constexpr uint32_t two=0x20002000u, half=0x08000800u;
 constexpr uint32_t output1_delta=0x1910u-output_size, address1_delta=0x90u-output_address;
+// A camera picture: reads it, moves black to zero, balances white and completes the
+// colors of each pixel. Then come the color matrix, gamma and the conversion to video.
+constexpr uint32_t raw_blocks=1u|1u<<10|1u<<16|1u<<22, color_blocks=1u<<1|1u<<8|1u<<9|1u<<18;
+constexpr uint32_t uyvy=0x40001100u;
+constexpr uint32_t suppress_false_color=1u<<8;      // medium, without extra sharpness
+// BT.601 with the range of video, 1024 is 1
+constexpr int32_t bt601[9]={263,516,100, -152,-298,450, 450,-377,-73};
+constexpr uint32_t video_black=16u<<8, no_color=128u<<8;
 // Three channels in two planes, chroma halved in both directions. The decoder's
 // 128-byte columns are what the specification calls wallpaper.
 constexpr uint32_t nv12=0x40000210u, wallpaper=1u<<29, bits10=1u, bits16=3u;
@@ -76,7 +85,19 @@ void address(uint32_t reg,uint64_t v) noexcept {
     regs.wr32(reg+4u,uint32_t(v>>32));
 }
 bool is(uint32_t reg,uint64_t v) noexcept { return regs.rd32(reg)==uint32_t(v) && regs.rd32(reg+4u)==uint32_t(v>>32); }
-void configure(const Job &j) noexcept {
+// Everything else would be read or written at zero. False if a wrong address would write somewhere else.
+bool addresses(uint64_t in0,uint64_t in1,uint64_t out0,uint64_t out1,uint64_t tiles) noexcept {
+    for (uint32_t r=other_address;r<=last_address;r+=8u) address(r,0);
+    address(input_address,in0);
+    address(input_address+8u,in1);
+    address(input_address+16u,0);
+    address(output_address,out0);
+    address(output_address+8u,out1);
+    address(tile_address,tiles);
+    return is(input_address,in0) && is(input_address+8u,in1) && is(output_address,out0) && is(output_address+8u,out1) &&
+        is(tile_address,tiles);
+}
+bool configure(const Job &j) noexcept {
     const auto &p=j.picture;
     const bool deep=p.depth==10u;
     for (uint32_t r=other_address;r<=last_address;r+=8u) address(r,0);
@@ -111,6 +132,42 @@ void configure(const Job &j) noexcept {
     regs.wr32(output_clip+delta,whole_range);
     regs.wr32(output_clip+delta+4u,whole_range);
     address(tile_address,j.tiles);
+    return true;
+}
+void matrix(uint32_t reg,const int32_t (&m)[9],uint32_t first,uint32_t others) noexcept {
+    const auto pair=[](int32_t low,int32_t high) { return (uint32_t(high)&0x3fffu)<<16|(uint32_t(low)&0x3fffu); };
+    for (uint32_t i=0;i<5u;++i) regs.wr32(reg+4u*i,pair(m[2u*i],i<4u ? m[2u*i+1u] : 0));
+    regs.wr32(reg+20u,first<<10);
+    regs.wr32(reg+24u,others<<10);
+    regs.wr32(reg+28u,others<<10);
+}
+bool configure(const RawJob &j) noexcept {
+    const auto &p=j.picture;
+    const auto &l=j.look;
+    regs.wr32(bayer_enable,raw_blocks);
+    regs.wr32(rgb_enable,color_blocks);
+    regs.wr32(color_order,l.order);
+    regs.wr32(input_size,p.height<<16|p.width);
+    regs.wr32(input_format,bits16);
+    regs.wr32(input_stride,p.input_stride);
+    regs.wr32(input_stride+4u,0);
+    regs.wr32(black_level,l.black<<16|l.black);
+    regs.wr32(black_level+4u,l.black<<16|l.black);
+    regs.wr32(black_level+8u,0);
+    regs.wr32(white_balance,l.green<<16|l.red);
+    regs.wr32(white_balance+4u,l.blue);
+    regs.wr32(demosaic,suppress_false_color);
+    matrix(color_matrix,l.matrix,0,0);
+    for (uint32_t i=0;i<64u;++i) regs.wr32(gamma_curve+4u*i,l.gamma[i]);
+    matrix(video_matrix,bt601,video_black,no_color);
+    regs.wr32(output_size,p.height<<16|p.width);
+    regs.wr32(output_format,uyvy);
+    regs.wr32(output_stride,p.output_stride);
+    regs.wr32(output_stride+4u,0);
+    regs.wr32(output_transform,0);
+    regs.wr32(output_clip,whole_range);
+    regs.wr32(output_clip+4u,whole_range);
+    return addresses(j.input,0,j.output,0,j.tiles);
 }
 }
 
@@ -261,5 +318,38 @@ bool run(const Job &j,uint32_t &us) noexcept {
     }
     us=uint32_t(ns/1000u);
     return true;
+}
+bool run(const RawJob &j,uint32_t &us) noexcept {
+    us=0;
+    const uint32_t before=jobs();
+    if ((before&255u)!=(before>>8) || regs.rd32(status) || !configure(j)) return false;
+    uint64_t limit=0,now=0;
+    kpi_nanoseconds_to_absolutetime(limit_ns,&limit);
+    {
+        Guard g;
+        if (line.broken || line.wanted || line.done) return false;
+        line.wanted=true;
+        kpi_clock_get_uptime(&now);
+        line.began=now;
+        regs.wr32(control,j.count<<16|copy|queue);
+    }
+    bool block=false;
+    {
+        Guard g;
+        // A late wake-up is not a timeout. Only a missing interrupt is.
+        if (!line.done) block=kpi_assert_wait_deadline(&line.done,kThreadUnint,now+limit)==kThreadWaiting;
+    }
+    if (block) (void)kpi_thread_block(nullptr);
+    {
+        Guard g;
+        if (!line.done) line.broken=true;
+        line.done=false;
+        if (line.broken) return false;
+    }
+    uint64_t ns=0;
+    if (line.ended>line.began) kpi_absolutetime_to_nanoseconds(line.ended-line.began,&ns);
+    us=uint32_t(ns/1000u);
+    const uint32_t after=jobs();
+    return (after&255u)==(after>>8) && (after&255u)==((before&255u)+1u)%256u;
 }
 }

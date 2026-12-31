@@ -33,10 +33,12 @@ namespace engine {
 [[nodiscard]] bool suitable() noexcept;     // the board this was proven on
 [[nodiscard]] bool healthy() noexcept;      // cool enough
 [[nodiscard]] bool start() noexcept;        // once per boot, then just usable()
+void system_wake() noexcept;                // the decoder lost power and all its state
 [[nodiscard]] bool isolate(Space &) noexcept;
 // Converts one picture. The caller has just mapped the output and unmaps it with
 // forget(), after which the camera processor can no longer reach it.
 [[nodiscard]] Ran convert(Space &,const isp::Job &,uint32_t &us) noexcept;
+[[nodiscard]] Ran convert(Space &,const isp::RawJob &,uint32_t &us) noexcept;    // the output may stay mapped
 [[nodiscard]] bool forget(Space &) noexcept;
 [[nodiscard]] Ran run(Space &,const hfe_write (&one)[HFE_PHASE1_WRITES],
                       const hfe_write (&two)[HFE_PHASE2_WRITES],uint32_t commands,Took &) noexcept;

@@ -16,6 +16,10 @@ Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is
 
 On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
+[Displays on CAM/DISP](displays.md#displays-on-camdisp) (DSI) are untested.
+
+[Monitor controls](displays.md#monitor-controls) such as brightness work with BetterDisplay on the Pi 5.
+
 - Moving large windows can stutter, even at a high refresh rate.
 - The desktop can be busy for several minutes after startup.
 - An app can pause when it first opens, while Metal compiles its shaders.
@@ -25,9 +29,10 @@ On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (
 | Feature | Hardware result | Limit |
 | --- | --- | --- |
 | Metal | The Pi 5 and CM5 rendered all nine test scenes correctly, and compute results matched the CPU. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
+| OpenGL | Versions up to 4.1 work, as on every Mac. | Games can be slow. |
 | Safari | JavaScript and Canvas work. | Browser speed was not measured. |
 | HEVC | 4K 10-bit video plays at normal speed on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
-| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. | 5.1, 7.1 and two monitors at once are untested. |
+| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. Two monitors play at the same time, each with its own output. | 5.1 and 7.1 are untested. |
 
 ### Music
 
@@ -47,8 +52,11 @@ While no one is signed in, `audiomxd` and `configd` keep more than one core busy
 
 - **Ethernet.** Gigabit on all three boards.
 - **USB.** On the Pi 5, a keyboard, a mouse and a second drive work next to a USB startup disk.
+- **USB serial ports.** On the Pi 500+, a Flipper Zero connects to qFlipper. Other [serial devices](apple-usb.md#serial-ports) and boards are untested.
 - **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can’t be reached over the network until [Wake on LAN](runtime.md#wake-on-lan) wakes it. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **Deep sleep.** [It turns off almost everything but the memory](sleep.md) and works on a Pi 500+ with an SSD. Only the power button wakes it. It is off by default, needs a bootloader from December 2026 or later and doesn’t work together with [faster memory](memory.md). Other boards are untested.
 - **Wake on LAN.** A magic packet over the network cable [wakes a sleeping Pi 500+](runtime.md#wake-on-lan) if “Wake for network access” is on. It doesn’t work over Wi-Fi or after shutting down. The Pi 5 and sleep proxies are untested.
+- **Scheduled wake.** The Pi [wakes from sleep at a set time](runtime.md#scheduled-wakes), but not from deep sleep.
 - **Display sleep.** The HDMI signal stops while the display is off, so the monitor goes into standby. HDMI audio stops with it. Tested on a Pi 5 with one 4K monitor at 60 Hz.
 - **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
 - **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
@@ -82,7 +90,7 @@ A superscript ¹ in the [README](../README.md) refers to the results below.
 | Pi 5, single monitor | 3840 × 2160 at 60 Hz with HiDPI and 2560 × 1080 at up to 120 Hz |
 | Pi 5, built-in wireless | Scanning and joining WPA2-Personal and WPA3-Personal networks through macOS, obtaining an IP address and exchanging data |
 | Pi 5, Bluetooth | Pairing and using a Bluetooth mouse |
-| Pi 5, CSI-2 camera | QuickTime captured color video from an IMX219 on CAM0. In testing: automatic white balance and brightness at 640 × 360, and no color bars during video. |
+| Pi 5, CSI-2 camera | Photo Booth showed an OV5647 (Camera Module 1.3) at 1280 × 720 and 30 fps on CAM/DISP 0 and 1, one at a time, with automatic exposure and white balance. In testing: the IMX219, which last worked in QuickTime before the image processor took over the colors, and a camera during hardware-decoded video. |
 | CM5, storage | USB startup and APFS TRIM on NVMe |
 
 [Build the runtime](runtime.md)

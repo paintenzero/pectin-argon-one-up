@@ -1983,6 +1983,7 @@ tex_dim_props(int dim)
 {
    switch (dim) {
    case MF_AIR_TEX_1D:
+   case MF_AIR_TEX_BUFFER:
       return (struct tex_dim_info){ GLSL_SAMPLER_DIM_1D, false, false, true, 1 };
    case MF_AIR_TEX_1D_ARRAY:
       return (struct tex_dim_info){ GLSL_SAMPLER_DIM_1D, true, false, true, 1 };
@@ -2029,6 +2030,7 @@ parse_tex_dim_suffix(const char *s)
       { "texture_3d",         MF_AIR_TEX_3D },
       { "texture_2d",         MF_AIR_TEX_2D },
       { "texture_1d",         MF_AIR_TEX_1D },
+      { "texture_buffer_1d",  MF_AIR_TEX_BUFFER },
       { "depth_2d_array",     MF_AIR_TEX_2D_ARRAY_DEPTH },
       { "depth_cube_array",   MF_AIR_TEX_CUBE_ARRAY_DEPTH },
       { "depth_cube",         MF_AIR_TEX_CUBE_DEPTH },
@@ -2266,7 +2268,7 @@ gather_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim, bool is_
    return res;
 }
 
-/* air.read_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,2d_ms}[.i16].*
+/* air.read_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,2d_ms,buffer_1d}[.i16].*
  * air.read_depth_{2d,2d_array,cube,cube_array,2d_ms}[.i16].*
  * A cube face is read as image 'face' of a 2D array, a cube array's as image 6 * index + face. */
 static nir_def *
@@ -2379,7 +2381,7 @@ read_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    return res;
 }
 
-/* air.write_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array}[.i16].* (a cube array's image
+/* air.write_texture_{1d,1d_array,2d,2d_array,3d,cube,cube_array,buffer_1d}[.i16].* (a cube array's image
  * 6 * index + face, as image_store's third coordinate) */
 static void
 write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
@@ -2394,7 +2396,7 @@ write_tex(struct ctx *c, LLVMValueRef call, const char *name, int dim)
    nir_def *val = getd(c, LLVMGetOperand(call, idx++));
    const unsigned nargs = LLVMGetNumArgOperands(call);
    nir_def *lod = NULL;
-   if (dim != MF_AIR_TEX_1D && dim != MF_AIR_TEX_1D_ARRAY && idx + 1 < nargs)
+   if (di.glsl_dim != GLSL_SAMPLER_DIM_1D && idx + 1 < nargs)
       lod = getd(c, LLVMGetOperand(call, idx));
    if (c->failed)
       return;
@@ -4057,6 +4059,21 @@ emit_pack(nir_builder *b, const char *name, nir_def *v)
    return NULL;
 }
 
+/* A texture read returns { texel, i8 residency }. Libraries built for older
+ * Metal versions (SDL's built-in shaders) declare the texel alone. */
+static void
+set_texel(struct ctx *c, LLVMValueRef inst, nir_def *texel)
+{
+   if (LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMStructTypeKind) {
+      set_def(c, inst, texel);
+      return;
+   }
+   struct aval *r = new_val(c, inst, AV_AGG);
+   r->m[0] = texel;
+   r->m[1] = nir_imm_intN_t(&c->b, 0, 8);
+   r->nm = 2;
+}
+
 static void
 emit_call(struct ctx *c, LLVMValueRef inst)
 {
@@ -4072,10 +4089,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = sample_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4086,10 +4100,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = gather_tex(c, inst, name, dim, is_cmp);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }
@@ -4099,10 +4110,7 @@ emit_call(struct ctx *c, LLVMValueRef inst)
          nir_def *s = read_tex(c, inst, name, dim);
          if (!s)
             return;
-         struct aval *r = new_val(c, inst, AV_AGG);
-         r->m[0] = s;
-         r->m[1] = nir_imm_intN_t(b, 0, 8);
-         r->nm = 2;
+         set_texel(c, inst, s);
          return;
       }
    }

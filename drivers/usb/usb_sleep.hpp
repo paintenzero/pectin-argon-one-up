@@ -1,17 +1,18 @@
 #pragma once
 #include "power_plane.hpp"
 #include "service_class.hpp"
+#include "sleep.hpp"
 #include "uart_log.hpp"
 
 extern "C" pectin::IOService *kpi_IOService_getProvider(const pectin::IOService *);
 
 namespace pectin::apple_usb {
 
-// USB keeps running while the board sleeps, so that a key press can end the sleep.
+// USB keeps running in a light sleep, so that a key press can end it. In a deep one it has no power.
 //
 // A service follows all its power parents together (IOService::handlePowerDomainWillChangeTo
 // combines their flags). IOPCIBridge, its devices and every USB service below ask for
-// kIOPMPowerOn. With one more parent that always offers it, macOS never powers them down.
+// kIOPMPowerOn. With one more parent that offers it, macOS never powers them down.
 class StaysOn {
     static constexpr uint32_t kInstanceBytes = 0x180;
     static inline ServiceClass<kInstanceBytes> service{};
@@ -28,6 +29,10 @@ class StaysOn {
             set_vslot(methods, kpi::kSlotDtorD0, keep);
             set_vslot(methods, kpi::kSlotGetMetaClass,
                       +[](const void *) noexcept -> const OSMetaClass * { return service.type.as_meta(); });
+            // The highest state this parent may have, given what the system offers
+            set_vslot(methods, kpi::kSlotMaxCapabilityForDomainState, +[](void *, uint64_t offered) noexcept -> uint64_t {
+                return (offered & power::power_on) || !sleep::is_deep();
+            });
         });
     }
 

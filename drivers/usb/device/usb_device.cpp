@@ -200,7 +200,8 @@ IOReturn go_on_bus(void *, bool on) noexcept {
         }
         return kIOReturnSuccess;
     }
-    if (!core().start()) {
+    // Sleep takes the controller's power away.
+    if (!mbox::power_on(kFirmwareUsbDevice) || !core().start()) {
         klog("[pectin:usb-c] the controller did not start\n");
         return kIOReturnNotReady;
     }

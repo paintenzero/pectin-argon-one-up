@@ -39,6 +39,10 @@ void retain_firmware_clocks() noexcept;
 /* Returns true if BCM2712 VC6 HVS (C0=0x53 or D0=0x54) is present and pi5_kms != 0. */
 bool is_supported() noexcept;
 
+// After a sleep both outputs, the HVS and their clocks are off. Make the
+// registers accessible again, and forget what was programmed.
+void power_lost() noexcept;
+
 // Forget a removed sink's outstanding SCDC state without touching the bus.
 void receiver_detached(uint32_t port) noexcept;
 

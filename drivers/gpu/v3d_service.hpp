@@ -7,6 +7,7 @@ namespace pectin::v3d_svc {
 
 bool register_service() noexcept;
 void publish_hdr_capability() noexcept;
+bool called_by_window_server() noexcept;
 void update_perf_stats() noexcept;
 void account_gpu_time(uintptr_t owner, uint64_t busy_us) noexcept;
 

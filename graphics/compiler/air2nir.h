@@ -85,6 +85,7 @@ enum {
    MF_AIR_TEX_2D_MS = 10,          /* texture2d_ms: read(coord, sample) -> nir_texop_txf_ms */
    MF_AIR_TEX_2D_MS_DEPTH = 11,    /* depth2d_ms */
    MF_AIR_TEX_CUBE_ARRAY_DEPTH = 12, /* depthcube_array */
+   MF_AIR_TEX_BUFFER = 13,         /* texture_buffer: read, written and measured like a 1D texture */
 };
 
 struct mf_air_varyings {
