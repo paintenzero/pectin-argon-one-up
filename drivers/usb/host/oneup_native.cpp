@@ -3,6 +3,7 @@
 #include "oneup_native.hpp"
 #include "oneup_features.hpp"
 #include "oneup_queue.hpp"
+#include "power_supply.hpp"
 #include "vma2_kpi.hpp"
 
 namespace pectin::usb::oneup {
@@ -208,6 +209,7 @@ void enqueue(const uint8_t *packet, uint64_t us) noexcept {
 void attach() noexcept {
     if (g.attempted) return;
     g.attempted = true;
+    supply::oneup_found();
     g.lock = kpi_IOLockAlloc();
     if (g.lock && !kpi_IOCreateThread(worker, nullptr)) {
         kpi_IOLockFree(g.lock);

@@ -254,6 +254,311 @@ struct mfws_draw {
    int strip;                 /* 0 = triangle list, 1 = triangle strip */
 };
 
+/* True when the vertex mapping is a translation by whole pixels, optionally
+ * reflected. With no perspective, that maps every destination pixel centre
+ * to an exact texel centre. Use double for the proof: rounding u * width
+ * to float first could hide a fractional offset. */
+static inline int mfws_stage_centres(const struct mfws_draw *d, unsigned t)
+{
+   const struct mfws_surface *s = &d->tex[t];
+   if (s->next_mix || s->cparams || d->texfn || d->count < 3 || d->count > 512 ||
+       !(((s->fmt == MFWS_FMT_BGRA8 || s->fmt == MFWS_FMT_RGBA8) && s->bpp == 4) ||
+         (s->fmt == MFWS_FMT_R8 && s->bpp == 1) || (s->fmt == MFWS_FMT_RG8 && s->bpp == 2)))
+      return 0;
+   int x = 0, y = 0, u = 0, v = 0;
+   int right = 1, left = 1, down = 1, up = 1;
+   for (uint32_t i = 0; i < d->count; ++i) {
+      if (d->vok && !d->vok[i])
+         return 0;
+      const struct mfws_vertex *p = &d->verts[i];
+      const double a = (double)(t ? p->u1 : p->u0) * (s->normalized ? s->width : 1);
+      const double b = (double)(t ? p->v1 : p->v0) * (s->normalized ? s->height : 1);
+      if (!(p->x >= -16384 && p->x <= 16384 && p->y >= -16384 && p->y <= 16384 &&
+            a >= -16384 && a <= 16384 && b >= -16384 && b <= 16384) ||
+          (int)p->x != p->x || (int)p->y != p->y || (int)a != a || (int)b != b)
+         return 0;
+      if (!i) {
+         x = (int)p->x; y = (int)p->y; u = (int)a; v = (int)b;
+         continue;
+      }
+      right &= (int)a - u == (int)p->x - x;
+      left  &= (int)a - u == x - (int)p->x;
+      down  &= (int)b - v == (int)p->y - y;
+      up    &= (int)b - v == y - (int)p->y;
+      if (!(left || right) || !(up || down))
+         return 0;
+   }
+   return 1;
+}
+
+/* Interpolated normalized coordinates can carry a rounding error into a
+ * later multiply by colour or alpha. For those passes only trust a complete
+ * power-of-two quad. Each step in the interpolation is exactly representable. */
+static inline int mfws_exact_quad(const struct mfws_draw *d, unsigned t)
+{
+   const struct mfws_surface *s = &d->tex[t];
+   const uint32_t w = s->width, h = s->height;
+   if (!d->strip || d->count != 4 || !w || !h || w > 4096 || h > 4096 || (w & (w - 1)) || (h & (h - 1)))
+      return 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      const struct mfws_vertex *p = &d->verts[i];
+      const float u = t ? p->u1 : p->u0, v = t ? p->v1 : p->v0;
+      if (p->x != d->verts[0].x + (i & 1 ? w : 0) || p->y != d->verts[0].y + (i & 2 ? h : 0) ||
+          (u != 0 && u != (s->normalized ? 1 : w)) || (v != 0 && v != (s->normalized ? 1 : h)))
+         return 0;
+   }
+   return 1;
+}
+
+/* Keep the one-fetch filter for a whole, upright window shifted partially
+ * outside a small display. The V3D 7.1 viewport is centred on the target.
+ * Stay within 1536 pixels of that centre on both axes to keep these exact
+ * integer vertices well inside the hardware guard band. Do not alter the
+ * original vertices, UV interpolation, scissor, colour or blend state. */
+static inline int mfws_window_translation(const struct mfws_draw *d)
+{
+   const struct mfws_surface *s = &d->tex[0];
+   if (d->count != 4 || !d->strip || !s->normalized || s->cprog ||
+       !s->width || !s->height || s->width > 1536 || s->height > 1536 ||
+       s->fmt != MFWS_FMT_BGRA8 || d->dst.fmt != MFWS_FMT_BGRA8 ||
+       !d->dst.width || !d->dst.height || d->dst.width > 2048 || d->dst.height > 2048 ||
+       (d->write_mask && d->write_mask != 15))
+      return 0;
+   const struct mfws_vertex *v = d->verts;
+   for (unsigned i = 0; i < 4; ++i) {
+      const struct mfws_vertex *p = &v[i];
+      const float x = 2 * p->x - d->dst.width, y = 2 * p->y - d->dst.height;
+      if (x < -3072 || x > 3072 || y < -3072 || y > 3072 ||
+          p->x != v->x + ((i & 1) ? s->width : 0) || p->y != v->y + ((i & 2) ? s->height : 0) ||
+          p->u0 != (i & 1) || p->v0 != (i >> 1) ||
+          p->r != 1 || p->g != 1 || p->b != 1 || p->a != 1)
+         return 0;
+   }
+   return 1;
+}
+
+/* A floating-point target retains very small filter errors. Preserve
+ * bilinear filtering except on a complete power-of-two tile. Like the
+ * direct BGRA path, require an identical V3D 1/64-pixel grid. Only
+ * exact endpoints on either boundary, and no clip-plane crossings. */
+static inline int mfws_tile_axis(float x, unsigned edge, unsigned extent)
+{
+   if (!edge || edge >= extent)
+      return x == edge && (!edge || !(extent & (extent - 1)));
+   const float drift = x - edge;
+   return drift >= -0x1p-12f && drift <= 0x1p-12f;
+}
+
+static inline int mfws_float_tile(const struct mfws_draw *d, unsigned t, int input)
+{
+   const struct mfws_surface *s = &d->tex[t];
+   const uint32_t w = s->width, h = s->height, dw = d->dst.width, dh = d->dst.height;
+   if (!d->strip || d->count != 4 || !dw || !dh || dw > 4096 || dh > 4096 ||
+       !w || !h || w > dw || h > dh || (w & (w - 1)) || (h & (h - 1)) ||
+       s->next_mix || s->cparams || s->cprog || d->texfn ||
+       (d->blend != MFWS_BLEND_NONE && d->blend != MFWS_BLEND_SOVER) ||
+       (input != MFWS_IN_TEX && input != MFWS_IN_AAAA && input != MFWS_IN_RRRR) ||
+       (s->fmt != MFWS_FMT_BGRA8 && s->fmt != MFWS_FMT_RGBA8 && s->fmt != MFWS_FMT_R8 && s->fmt != MFWS_FMT_RG8))
+      return 0;
+   unsigned x = 0, y = 0, corner = 0;
+   const float right = s->normalized ? 1 : w, bottom = s->normalized ? 1 : h;
+   for (unsigned i = 0; i < 4; ++i) {
+      const struct mfws_vertex *p = &d->verts[i];
+      if ((d->vok && !d->vok[i]) || !(p->x >= 0 && p->x <= dw && p->y >= 0 && p->y <= dh))
+         return 0;
+      const float u = t ? p->u1 : p->u0, v = t ? p->v1 : p->v0;
+      if (!i) {
+         x = (unsigned)(p->x + .5f);
+         y = (unsigned)(p->y + .5f);
+         corner = (u == right) | ((v == bottom) << 1);
+      }
+      if (!mfws_tile_axis(p->x, x + (i & 1 ? w : 0), dw) || !mfws_tile_axis(p->y, y + (i & 2 ? h : 0), dh) ||
+          u != ((corner ^ i) & 1 ? right : 0) || v != ((corner ^ i) & 2 ? bottom : 0))
+         return 0;
+   }
+   return 1;
+}
+
+static inline int mfws_single_fetch(const struct mfws_draw *d, unsigned t, int op, int input)
+{
+   const int image = !t && op == MFWS_OP_IMG;
+   if (!image && op != MFWS_OP_MUA && op != MFWS_OP_M1A)
+      return 0;
+   if (d->dst.fmt == MFWS_FMT_RGBA16F)
+      return mfws_float_tile(d, t, input);
+   const struct mfws_surface *s = &d->tex[t];
+   const int colour = s->fmt == MFWS_FMT_BGRA8 || s->fmt == MFWS_FMT_RGBA8;
+   const int coverage = (s->fmt == MFWS_FMT_R8 || s->fmt == MFWS_FMT_RG8) && input == MFWS_IN_AAAA;
+   const int eligible = image ? (colour && (input == MFWS_IN_TEX || input == MFWS_IN_XRG)) || coverage
+                              : (t && coverage) || (!t && colour && input == MFWS_IN_TEX);
+   if (!eligible || (d->blend != MFWS_BLEND_NONE && d->blend != MFWS_BLEND_SOVER) || !mfws_stage_centres(d, t))
+      return 0;
+   /* Clipping can introduce new vertices whose interpolated UVs are
+    * no longer exactly aligned. Preserve the requested filter then. */
+   for (unsigned i = 0; i < d->count; ++i) {
+      const struct mfws_vertex *v = &d->verts[i];
+      if (v->x < 0 || v->y < 0 || v->x > d->dst.width || v->y > d->dst.height)
+         return image && input == MFWS_IN_TEX && mfws_window_translation(d);
+   }
+   if (mfws_exact_quad(d, t))
+      return 1;
+   /* Repeated alpha modulation can accumulate a rounding error at each
+    * layer. Outside an exact quad only plain, white-modulated colour
+    * textures can also use source-over. Check all four channels below. */
+   if (!image || (d->blend != MFWS_BLEND_NONE && !(colour && input == MFWS_IN_TEX)) ||
+       s->width > 4096 || s->height > 4096)
+      return 0;
+   for (unsigned i = 0; i < d->count; ++i) {
+      const struct mfws_vertex *p = &d->verts[i];
+      if (p->r != 1 || p->g != 1 || p->b != 1 || p->a != 1)
+         return 0;
+   }
+   return 1;
+}
+
+/* For an upright image translation, the fragment's pixel coordinates
+ * address the BGRA words directly. Keep the final legal word as a hard
+ * bound, including for helper invocations outside the covered quad. */
+struct mfws_bgra_copy {
+   uint32_t last, reserved, pitch, bias;
+};
+
+/* QuartzCore's viewport transform can put an integer edge one float away.
+ * The GPU sees x*s-1 and 1-y*s. Accept only equal clip coordinates with
+ * either fused or separate multiply and add. Never change a vertex. */
+static inline int mfws_same_clip(float x, uint32_t pixel, uint32_t extent)
+{
+   if (x == pixel)
+      return 1;
+   /* Very small products can round twice when subtracting one. Require
+    * exact zero at the origin, including on targets without fused math. */
+   if (!pixel)
+      return 0;
+   const float scale = 2.0f / extent;
+   const double a = (double)x * scale, b = (double)pixel * scale;
+   return (float)(a - 1.0) == (float)(b - 1.0) && (float)a - 1.0f == (float)b - 1.0f;
+}
+
+/* A scrolling tile may arrive clipped to a subrectangle of the original
+ * texture. Accept only exact texel edges and geometry inside the viewport.
+ * The scissor and raster geometry stay intact. */
+static inline int mfws_rect_offset(const struct mfws_draw *d, uint32_t *bias)
+{
+   const struct mfws_surface *s = &d->tex[0];
+   if (d->count != (d->strip ? 4u : 6u))
+      return 0;
+   /* Name the two endpoints from the first corner. Either order is valid. */
+   int left = -1, right = -1, top = -1, bottom = -1, dx = 0, dy = 0;
+   unsigned corners[6];
+   int interior = d->dst.width <= 4096 && d->dst.height <= 4096;
+   int use_grid = 0;
+   for (unsigned i = 0; i < d->count; ++i) {
+      const struct mfws_vertex *q = &d->verts[i];
+      const double u = (double)q->u0 * (s->normalized ? s->width : 1);
+      const double v = (double)q->v0 * (s->normalized ? s->height : 1);
+      if ((d->vok && !d->vok[i]) || !(q->x >= 0 && q->x <= d->dst.width && q->y >= 0 && q->y <= d->dst.height) ||
+          !(u >= 0 && u <= s->width && v >= 0 && v <= s->height) || (int)u != u || (int)v != v ||
+          q->r != 1 || q->g != 1 || q->b != 1 || q->a != 1)
+         return 0;
+      const int x = (int)(q->x + .5f), y = (int)(q->y + .5f);
+      interior &= x > 0 && (uint32_t)x < d->dst.width && y > 0 && (uint32_t)y < d->dst.height;
+      if (!mfws_same_clip(q->x, (uint32_t)x, d->dst.width) ||
+          !mfws_same_clip(q->y, (uint32_t)y, d->dst.height)) {
+         const float ex = q->x - x, ey = q->y - y;
+         if (ex < -0x1p-12f || ex > 0x1p-12f || ey < -0x1p-12f || ey > 0x1p-12f)
+            return 0;
+         use_grid = 1;
+      }
+      if (!i) {
+         dx = x - (int)u; dy = y - (int)v;
+         left = (int)u; top = (int)v;
+      }
+      if (x - (int)u != dx || y - (int)v != dy)
+         return 0;
+      if (u != left && right < 0) right = (int)u;
+      if (v != top && bottom < 0) bottom = (int)v;
+      if ((u != left && u != right) || (v != top && v != bottom))
+         return 0;
+      corners[i] = 1u << ((u != left) + 2 * (v != top));
+   }
+   /* Our V3D 7.1 vertex shader rounds (clip * extent * 32) to an integer.
+    * For extents up to 4096 a 1/4096 px drift and viewport rounding
+    * together cost less than 1/8 of one such 1/64 px step. Restrict
+    * this test to interior rectangles where the clipper cannot run. */
+   if (use_grid && !interior)
+      return 0;
+   /* Two complete triangles meeting on a diagonal omit opposite corners.
+    * Their missing-bit masks must be 1 and 8 or 2 and 4, in either order. */
+   const int j = d->strip ? 1 : 3;
+   const unsigned a = 15u ^ (corners[0] | corners[1] | corners[2]);
+   const unsigned b = 15u ^ (corners[j] | corners[j + 1] | corners[j + 2]);
+   if (a * b != 8u)
+      return 0;
+   /* Adding the bias to y * pitch + 4 * x gives the source byte offset
+    * relative to the bound texture. Either translation can be negative. */
+   *bias = 0u - (uint32_t)dy * s->pitch - (uint32_t)dx * 4;
+   return 1;
+}
+
+static inline int mfws_plan_bgra_copy(const struct mfws_draw *d, int op, int input, struct mfws_bgra_copy *p)
+{
+   const struct mfws_surface *s = &d->tex[0];
+   if (op != MFWS_OP_IMG || (input != MFWS_IN_TEX && input != MFWS_IN_XRG) ||
+       (d->blend != MFWS_BLEND_NONE && !(d->blend == MFWS_BLEND_SOVER && input == MFWS_IN_TEX)) ||
+       (d->write_mask && d->write_mask != 15) ||
+       d->dst.fmt != MFWS_FMT_BGRA8 || d->dst.bpp != 4 || !d->dst.width || !d->dst.height || d->dst.width > 8192 || d->dst.height > 8192 ||
+       !s->handle || !s->va || s->fmt != MFWS_FMT_BGRA8 || s->bpp != 4 ||
+       !s->width || !s->height || s->width > 4096 || s->height > 4096 ||
+       ((s->pitch | s->bo_offset | s->va) & 3u) || s->pitch < 4 * s->width || s->pitch > 65536 ||
+       (uint64_t)s->bo_offset + (uint64_t)s->height * s->pitch > s->len ||
+       !d->verts || d->texfn || s->next_mix || s->cparams || s->cprog)
+      return 0;
+   if (!mfws_rect_offset(d, &p->bias))
+      return 0;
+   p->last = (s->height - 1) * s->pitch + (s->width - 1) * 4;
+   p->reserved = 0;
+   p->pitch = s->pitch;
+   return 1;
+}
+
+/* Only a whole, upright 4:2:0 picture reduced by exactly two maps an
+ * output pixel to its aligned 2 x 2 luma block here. Preserve the general
+ * sampler for crops, odd sizes, mipmaps, transformed and subpixel images. */
+static inline int mfws_half_420(const struct mfws_draw *d, int op, int input)
+{
+   const struct mfws_surface *s = &d->tex[0];
+   if (op != MFWS_OP_IMG || (input != MFWS_IN_TEX && input != MFWS_IN_XRG) ||
+       (d->dst.fmt != MFWS_FMT_BGRA8 && d->dst.fmt != MFWS_FMT_RGBA8 && d->dst.fmt != MFWS_FMT_RGBA16F) ||
+       (d->blend != MFWS_BLEND_NONE && d->blend != MFWS_BLEND_SOVER) ||
+       !mfws_fmt_ycc_planes(s->fmt) || !s->linear || !s->normalized || s->next_mix || d->texfn ||
+       !d->strip || d->count != 4 || s->width > 4096 || s->height > 4096 || s->width < 8 || s->height < 8 ||
+       ((s->width | s->height) & 1u) || ((s->pitch | s->alpha_pitch | s->alpha_off) & 3u) ||
+       s->c_width != s->width / 2 || s->c_height != s->height / 2 ||
+       s->bpp != (s->fmt == MFWS_FMT_X420 ? 2u : 1u))
+      return 0;
+   unsigned left = 0, top = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      const struct mfws_vertex *p = &d->verts[i];
+      if ((d->vok && !d->vok[i]) || !(p->x >= 0 && p->x <= 8192 && p->y >= 0 && p->y <= 8192) ||
+          p->x > d->dst.width || p->y > d->dst.height || p->u0 != (i & 1) || p->v0 != (i >> 1))
+         return 0;
+      /* A letterbox edge can drift on the trip from clip to pixel
+       * coordinates. Keep the vertices and require the exact same
+       * clip coordinates again for both forms of the transform. */
+      if (!i) {
+         left = (unsigned)(p->x + 0.5f);
+         top = (unsigned)(p->y + 0.5f);
+      }
+      const unsigned x = left + (i & 1 ? s->c_width : 0), y = top + (i & 2 ? s->c_height : 0);
+      if (p->x == x && p->y == y)
+         continue;
+      if (d->dst.width > 4096 || d->dst.height > 4096 || !mfws_same_clip(p->x, x, d->dst.width) ||
+          !mfws_same_clip(p->y, y, d->dst.height))
+         return 0;
+   }
+   return 1;
+}
+
 #define MFWS_CPROG_OPS 6
 #define MFWS_CPROG_FLOATS (MFWS_CPROG_OPS * 7 * 4)
 #define MFWS_CP_TONE 31   /* not one of QuartzCore's: c * p0.x + p0.y, cut off below 0 and above 1 */
@@ -345,12 +650,13 @@ int mfws_draw_alone(uint32_t conn, const struct mfws_draw *d, uint64_t *seq);
 /* onepass: every display surface is also written to a BGRA8 scanout buffer of the same size. With the pair
  * known, mfws_onepass does that in the open batch, from the tile buffer, instead of a second job that reads the surface
  * back. An RGBA16F batch carries 'bgra' as a second render target and converts. A BGRA8 batch stores its tiles twice.
- * mfws_onepass_pair: remember the pair. mfws_onepass_forget: before the memory of a BGRA copy goes.
+ * mfws_onepass_pair: remember the second target for RGBA16F at batch creation. BGRA8 can take the
+ * current scanout buffer at the end of the batch. mfws_onepass_forget: before a BGRA copy goes.
  * mfws_onepass: the rectangles {x0, y0, x1, y1} that changed, converted when the batch is flushed. 0: not done, nothing
  * has happened, convert the old way. */
 void mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface *bgra);
 void mfws_onepass_forget(uint32_t bgra_handle);
-int mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n);
+int mfws_onepass(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n);
 /* The same between two BGRA8 surfaces when the last batch is gone: a job of its own that copies tiles without a
  * shader. 0: not done, draw the copy. */
 int mfws_copy_tiles(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n);

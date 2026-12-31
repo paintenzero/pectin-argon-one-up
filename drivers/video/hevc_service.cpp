@@ -2,6 +2,7 @@
 #include "hevc_engine.hpp"
 #include "hevc_bus.hpp"
 #include "v3d71_hw.hpp"
+#include "buffer_clear.hpp"
 extern "C" {
 #include "check.h"
 }
@@ -135,7 +136,7 @@ bool allocate(Memory &m,size_t bytes) noexcept {
     m.prepared=true;
     m.cpu=static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(d));
     if (!m.cpu) return false;
-    mem_zero(m.cpu,bytes);
+    v3d::clear_new_buffer(m.cpu,bytes);
     hw::bus::publish(m.cpu,bytes);
     return true;
 }
@@ -374,12 +375,19 @@ struct Surface {
         if (!md || kpi_IOMemoryDescriptor_getLength(md)<bytes) return;
         wired=kpi_IOGeneralMemoryDescriptor_prepare(md,kIODirectionInOut)==kIOReturnSuccess;
         if (wired) map=kpi_IOMemoryDescriptor_map(md,0u);
-        if (map) cpu=reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(map));
+        if (map) {
+            // Retention keeps the allocation alive. The separate use count
+            // also tells a video pool not to recycle its pixels, even if a
+            // late DMA outlives the client's pixel buffer after a fatal error.
+            kpi_IOSurface_increment_use_count(surface);
+            cpu=reinterpret_cast<uint8_t *>(kpi_IOMemoryMap_getVirtualAddress(map));
+        }
     }
     ~Surface() noexcept {
         if (lost) return;
         if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
         if (wired) (void)kpi_IOGeneralMemoryDescriptor_complete(md,kIODirectionInOut);
+        if (map) kpi_IOSurface_decrement_use_count(surface);
         if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
     }
 };
@@ -399,17 +407,26 @@ Ran fill(Session &s,uint64_t output,Surface &o,uint64_t bytes,const isp::Job &j,
     return Ran::dead;
 }
 // The session cannot go away meanwhile, and no other call uses mine.
-IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uint32_t &us,uint64_t &cpu_us) noexcept {
+IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,bool half,uint32_t &us,uint64_t &cpu_us) noexcept {
     const auto began=hw::bus::usec();
     isp::Job j{};
     j.picture={s.depth,s.width,s.height,s.map.luma_pitch,c.x,c.y,c.width,c.height,{c.stride[0],c.stride[1]}};
+    if (half) {
+        // CoreVideo can put a 512-byte header before its first plane.
+        if (c.width!=3840u || c.height!=2160u || (c.offset[0]!=0u && c.offset[0]!=512u) ||
+            c.offset[1]%64u || c.offset[1]<uint64_t(c.offset[0])+uint64_t(c.stride[0])*1080u)
+            return kIOReturnBadArgument;
+        j.picture.shown_width=1920;
+        j.picture.shown_height=1080;
+        j.picture.half=true;
+    }
     auto &tiles=*reinterpret_cast<isp::Tile (*)[isp::max_tiles]>(s.commands.cpu+tiles_at+(&mine-s.conversion)*host_page);
     j.count=isp::split(j.picture,tiles);
     if (!j.count) return kIOReturnBadArgument;
     // split() has bounded the height, so this cannot overflow.
     uint64_t bytes=0;
     for (uint32_t i=0;i<2;++i) {
-        const uint64_t end=c.offset[i]+uint64_t(c.stride[i])*(c.height>>i);
+        const uint64_t end=c.offset[i]+uint64_t(c.stride[i])*(j.picture.shown_height>>i);
         if (c.offset[i]%16u) return kIOReturnBadArgument;
         if (bytes<end) bytes=end;
     }
@@ -422,6 +439,14 @@ IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uin
     j.tiles=mine.tiles.iova;
     Surface o(c.surface,task,bytes);
     if (!o.cpu) return kIOReturnBadArgument;
+    if (half) {
+        if (kpi_IOSurface_getWidth(o.surface)!=1920u || kpi_IOSurface_getHeight(o.surface)!=1080u ||
+            kpi_IOSurface_getPixelFormat(o.surface)!=0x78343230u || // x420
+            kpi_IOSurface_getPlaneCount(o.surface)!=2u) return kIOReturnBadArgument;
+        for (uint32_t i=0;i<2;++i)
+            if (kpi_IOSurface_getPlaneOffset(o.surface,i)!=c.offset[i] ||
+                kpi_IOSurface_getPlaneBytesPerRow(o.surface,i)!=c.stride[i]) return kIOReturnBadArgument;
+    }
     hw::bus::publish(tiles,sizeof(tiles));
     // Nothing dirty may be written back over the new picture.
     hw::bus::publish(o.cpu,bytes);
@@ -436,6 +461,9 @@ IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uin
             if (kpi_IOLockSleep(g.lock,&g.event,abort_safe)!=kThreadAwakened) r=kIOReturnAborted;
         }
         mine.asking=0;
+        // A previous owner may have suffered a fatal DMA error while this
+        // call waited. Leave its mappings alone. Our pages are still private.
+        if (!r && engine::reason()) r=kIOReturnOffline;
         if (r) {
             kpi_IOLockWakeup(g.lock,&g.work,true);      // others may have waited for us
             changed();
@@ -456,7 +484,7 @@ IOReturn convert(Session &s,Conversion &mine,task_t task,const mh_convert &c,uin
     cpu_us+=hw::bus::usec()-turn-us;
     return r==Ran::done ? kIOReturnSuccess : r==Ran::dead ? kIOReturnOffline : kIOReturnNotReady;
 }
-IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,uint64_t &took) noexcept {
+IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,bool half,uint64_t &took) noexcept {
     Session *s;
     Conversion *mine=nullptr;
     {
@@ -473,7 +501,7 @@ IOReturn convert(uintptr_t owner,task_t task,const mh_convert &c,uint64_t &took)
     }
     uint32_t us=0;
     uint64_t cpu_us=0;
-    const auto r=convert(*s,*mine,task,c,us,cpu_us);
+    const auto r=convert(*s,*mine,task,c,half,us,cpu_us);
     Locked l;
     mine->used=false;
     --s->users;
@@ -686,8 +714,9 @@ IOReturn call(uintptr_t owner,task_t task,uint32_t selector,IOExternalMethodArgu
             if (!shape(0,0,0) || !a.structureOutput || a.structureOutputSize!=sizeof(mh_caps)) return kIOReturnBadArgument;
             // Clients take 0 for a decoder that is gone for good. Being warm or
             // having four sessions already is answered by OPEN.
-            const mh_caps c={MH_VERSION,engine::usable() && engine::suitable(),HFE_MAX_SIDE,HFE_MAX_SIDE,
-                             HFE_MAX_LUMA,10,max_sessions,0};
+            const bool available=engine::usable() && engine::suitable();
+            const mh_caps c={MH_VERSION,available,HFE_MAX_SIDE,HFE_MAX_SIDE,
+                             HFE_MAX_LUMA,10,max_sessions,available ? uint32_t(MH_CAP_HALF_4K10) : 0u};
             mem_copy(a.structureOutput,&c,sizeof(c));
             return kIOReturnSuccess;
         }
@@ -717,11 +746,12 @@ IOReturn call(uintptr_t owner,task_t task,uint32_t selector,IOExternalMethodArgu
             close_session(s);
             return kIOReturnSuccess;
         }
-        case MH_SEL_CONVERT: {
+        case MH_SEL_CONVERT:
+        case MH_SEL_CONVERT_HALF: {
             if (!shape(0,sizeof(mh_convert),1) || a.structureOutputSize) return kIOReturnBadArgument;
             mh_convert c;
             mem_copy(&c,a.structureInput,sizeof(c));
-            return convert(owner,task,c,out[0]);
+            return convert(owner,task,c,selector==MH_SEL_CONVERT_HALF,out[0]);
         }
         default: return kIOReturnUnsupported;
     }

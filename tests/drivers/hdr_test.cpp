@@ -160,6 +160,12 @@ void contrast() {
 } // namespace
 
 int main() {
+    static_assert(hdr::oneup_panel(0xd04180, "BOE", 0x088b, 1920, 1200));
+    static_assert(hdr::oneup_panel(0xb041a1, "BOE", 0x088b, 1920, 1200));
+    static_assert(!hdr::oneup_panel(0xd04170, "BOE", 0x088b, 1920, 1200));
+    static_assert(!hdr::oneup_panel(0xd04180, "DEL", 0x088b, 1920, 1200));
+    static_assert(!hdr::oneup_panel(0xd04180, "BOE", 0x088a, 1920, 1200));
+    static_assert(!hdr::oneup_panel(0xd04180, "BOE", 0x088b, 1920, 1080));
     tint_request();
     color_filter();
     tinted_pointer();

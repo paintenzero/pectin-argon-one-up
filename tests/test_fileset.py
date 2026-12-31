@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from kernel.fileset import check_translation, executable_span, import_slots, map_instructions
 from kernel.translation import el1
-from kernel.image import BootArguments, ImageLayout, output_file
+from kernel.image import BootArguments, ImageLayout, nvme_arguments, output_file
 
 
 def fixture():
@@ -192,6 +192,30 @@ class RuntimeImage(unittest.TestCase):
 
 
 class ImageAbiTests(unittest.TestCase):
+    def test_nvme_depth_is_explicit_and_unambiguous(self):
+        profile = "pectin_pi5=1   test=original"
+        self.assertEqual(nvme_arguments(profile, None), profile)
+        for depth in ("16", "64"):
+            self.assertEqual(nvme_arguments(profile, depth), profile + " pectin_nvme_qd=" + depth)
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile + " pectin_nvme_qd=16", depth)
+        for invalid in ("", "0", "1", "32", "16 extra_arg=1", "16\n", "-16"):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile, invalid)
+
+    def test_nvme_host_memory_can_only_be_disabled(self):
+        profile = "  pectin_pi5=1   "
+        self.assertEqual(nvme_arguments(profile, None, None), profile)
+        self.assertEqual(nvme_arguments("", None, "0"), "pectin_nvme_hmb_mb=0")
+        self.assertEqual(nvme_arguments(profile, "16", "0"),
+                         "pectin_pi5=1 pectin_nvme_qd=16 pectin_nvme_hmb_mb=0")
+        for existing in ("pectin_nvme_hmb_mb=64", "pectin_nvme_hmb_mb=0", "pectin_nvme_hmb_mb"):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile + existing, "16", "0")
+        for invalid in ("", "1", "64", "0 debug=1", "-1", "0\n", 0):
+            with self.assertRaises(ValueError):
+                nvme_arguments(profile, "16", invalid)
+
     def boot(self, command):
         return BootArguments(0x10000, 0x2000, 0xa000, 0xb000, 0x3800,
                              0x9000, 4096, 1024, 768, 0x2800, 501, command)

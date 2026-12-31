@@ -32,8 +32,8 @@ static struct {
    _Alignas(128) _Atomic uint64_t head;      /* recorded */
    _Alignas(128) _Atomic uint64_t tail;      /* run */
    _Alignas(128) atomic_bool asleep;
-   atomic_uint waiting;       /* threads in mf_stream_wait() */
-   _Atomic uint64_t awaited;  /* the last position one of them has waited for */
+   _Atomic uint64_t wake_at;  /* earliest position requested by a sleeping waiter, 0 if none */
+   _Atomic uint64_t awaited;  /* latest requested position, including active spinners */
    atomic_uint looking;       /* threads that want the state lock */
    os_unfair_lock state;
    dispatch_semaphore_t wake;
@@ -148,8 +148,11 @@ stream_main(void *arg)
       }
       t += bytes;
       atomic_store(&g.tail, t);
-      if (atomic_load(&g.waiting)) {
+      const uint64_t wake_at = atomic_load(&g.wake_at);
+      if (wake_at && t >= wake_at) {
          pthread_mutex_lock(&g.done_lock);
+         /* Later waiters publish the next minimum before sleeping again. */
+         atomic_store(&g.wake_at, 0);
          pthread_cond_broadcast(&g.done);
          pthread_mutex_unlock(&g.done_lock);
       }
@@ -294,10 +297,20 @@ mf_stream_wait(uint64_t position)
       if (atomic_load_explicit(&g.tail, memory_order_acquire) >= position)
          return;
    pthread_mutex_lock(&g.done_lock);
-   atomic_fetch_add(&g.waiting, 1);
-   while (atomic_load(&g.tail) < position)
+   while (atomic_load(&g.tail) < position) {
+      const uint64_t earliest = atomic_load(&g.wake_at);
+      if (!earliest || position < earliest) {
+         /* Publish before checking tail again. With seq_cst here and in the
+          * worker, either we see completion or it sees this request. Only
+          * writers holding done_lock change wake_at. */
+         atomic_store(&g.wake_at, position);
+         if (atomic_load(&g.tail) >= position) {
+            atomic_store(&g.wake_at, earliest);
+            break;
+         }
+      }
       pthread_cond_wait(&g.done, &g.done_lock);
-   atomic_fetch_sub(&g.waiting, 1);
+   }
    pthread_mutex_unlock(&g.done_lock);
 }
 

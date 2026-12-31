@@ -4,6 +4,7 @@
  *                        batch with the offline backend
  *   test_mfws --hw       on the Pi: draw through mfws into the tool's own BOs
  *                        and compare every pixel with a CPU reference
+ *   test_mfws --hw --scanout   benchmark full copies to private BOs only
  *
  * The draws mirror what the stand-in sends: window-pixel vertices, BGRA8
  * raster targets and textures, A8 masks, premultiplied colours, clip rects. */
@@ -1090,6 +1091,79 @@ test_mip_levels(uint32_t conn, struct mf_offline *off)
    g_fail += fails;
 }
 
+/* Encode both screen sizes. The decoder also checks that the binning
+ * and rendering commands agree on the tile dimensions. */
+static void
+test_scanout_tiles(uint32_t conn, struct mf_offline *off)
+{
+   enum { WIDTH = 1920, PITCH = WIDTH * 4, HEIGHT = 1200 };
+   enum { SCALE, SINGLE, DIRTY, CLIPPED, NEAREST, VIDEO10, MENU10, BUSY10, VIDEO8, LOAD, AGAIN };
+   struct mf_bo *src = mf_bo_create(&g_dev, PITCH * 3240, "source");
+   struct mf_bo *dst = mf_bo_create(&g_dev, PITCH * HEIGHT, "display");
+   struct mf_bo *out = mf_bo_create(&g_dev, PITCH * HEIGHT, "scanout");
+   struct mf_bo *ui = mf_bo_create(&g_dev, 320 * 64 * 4, "overlay");
+   const float white[4] = {1, 1, 1, 1}, black[4] = {0, 0, 0, 1};
+   bool ok = src && dst && out && ui;
+   for (int h = 1080; ok && h <= HEIGHT; h += 120) {
+      for (int k = SCALE; ok && k <= AGAIN; k++) {
+         const bool video = k >= VIDEO10 && k <= VIDEO8;
+         const bool small = k == SCALE || k == VIDEO10 || k == MENU10 || k == AGAIN;
+         const unsigned overlays = k == MENU10 ? 1u : k == BUSY10 ? 2u : 0u;
+         struct mfws_vertex v[4];
+         const int y = video ? (h - 1080) / 2 : 0;
+         rect(v, 0, y, WIDTH, h - y, 0, 0, 1, 1, white);
+         struct mfws_draw d = {
+            .dst = surf(dst, WIDTH, h, PITCH, 4), .verts = v, .count = 4, .strip = 1,
+            .clip_x0 = k == CLIPPED, .clip_x1 = WIDTH, .clip_y1 = h, .op = MFWS_OP_IMG,
+            .in = {video ? MFWS_IN_XRG : MFWS_IN_TEX, MFWS_IN_WHT}
+         };
+         const struct mfws_surface scan = surf(out, WIDTH, h, PITCH, 4);
+         struct mfws_surface *s = &d.tex[0];
+         if (video) {
+            const int bytes = k == VIDEO8 ? 1 : 2;
+            *s = surf(src, 3840, 2160, 3840 * bytes, bytes);
+            s->fmt = bytes == 2 ? MFWS_FMT_X420 : MFWS_FMT_YCC_2P;
+            s->alpha_off = s->pitch * s->height;
+            s->alpha_pitch = s->pitch;
+            s->c_width = 1920;
+            s->c_height = 1080;
+            s->len = s->pitch * 3240;
+            mfws_ycc_matrix(s->ycc, 0, .2126, .0722, 0);
+         } else {
+            *s = surf(src, 1280, 720, 1280 * 4, 4);
+         }
+         s->normalized = 1;
+         s->linear = k != NEAREST;
+         int area[1][4] = {{k == DIRTY, 0, WIDTH, h}};
+         const uint32_t at = off->cl_count;
+         ok = (k == LOAD || mfws_clear(conn, &d.dst, black)) && mfws_draw(conn, &d);
+         for (unsigned j = 0; ok && j < overlays; ++j) {
+            const int x = 420 + (int)j * 340;
+            rect(v, x, h - 144, x + 320, h - 80, 0, 0, 1, 1, white);
+            *s = surf(ui, 320, 64, 320 * 4, 4);
+            s->linear = s->normalized = 1;
+            d.in[0] = MFWS_IN_TEX;
+            d.blend = MFWS_BLEND_SOVER;
+            ok = mfws_draw(conn, &d);
+         }
+         ok = ok && (k == SINGLE || mfws_onepass(&d.dst, &scan, area, 1));
+         mfws_flush();
+         struct mf_cl_stats st;
+         ok = ok && off->cl_count == at + 1 &&
+              !mf_validate_submit(&g_dev, &off->cl[at], off->bos, off->bo_count, &st, stdout) &&
+              !st.double_buffered && st.tile_width == 64 && st.tile_height == (small ? 32u : 64u) &&
+              st.draws == 1 + overlays && (k == LOAD || st.stores == (k == SINGLE ? 1u : 2u));
+         if (!ok) printf("FAIL scanout tiles height %d case %d\n", h, k);
+      }
+   }
+   mf_bo_destroy(&g_dev, ui);
+   mf_bo_destroy(&g_dev, out);
+   mf_bo_destroy(&g_dev, dst);
+   mf_bo_destroy(&g_dev, src);
+   printf("%s scanout tile selection\n", ok ? "PASS" : "FAIL");
+   if (!ok) g_fail++;
+}
+
 /* A BGRA8 display surface and its scanout buffer are written by the same job: one load at most, two stores. */
 static void
 test_scanout_copy(uint32_t conn, struct mf_offline *off)
@@ -1121,20 +1195,37 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
       EXPECT(!mf_validate_submit(&g_dev, &off->cl[at - 1], off->bos, off->bo_count, &st, stdout)); \
    } while (0)
 
-   /* unpaired, or nothing queued: the caller copies */
+   /* Reject an alias or undersized destination without altering the pending draw. */
    rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
-   EXPECT(mfws_draw(conn, &d) && !mfws_onepass(&src, scan.handle, none, 1));
+   struct mfws_surface short_buffer = scan;
+   short_buffer.len--;
+   EXPECT(mfws_draw(conn, &d) && !mfws_onepass(&src, &src, none, 1));
+   EXPECT(!mfws_onepass(&src, &short_buffer, none, 1));
    mfws_flush();
    NEXT();
    EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
    const uint32_t one = st.supertiles;
-   mfws_onepass_pair(&src, &scan);
-   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+   EXPECT(!mfws_onepass(&src, &scan, none, 1));
+
+   /* First use, with only a tiny draw. Even unchanged tiles reach the new
+    * buffer in that same job, with no full-screen texture sample. */
+   int all[1][4] = { { 0, 0, SW, SH } };
+   EXPECT(mfws_draw(conn, &d) && mfws_onepass(&src, &scan, all, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.draws == 1 && st.loads == 2 && st.load_addr[0] == src.va && st.load_addr[1] == src.va);
+   EXPECT(st.stores == 3 && st.store_addr[0] == src.va && st.store_addr[1] == scan.va &&
+          st.store_addr[2] == scan.va && st.supertiles > 100);
+   const uint32_t full = st.supertiles;
 
    /* damage inside the drawn tiles adds a store and nothing else */
    mfws_draw(conn, &d);
-   EXPECT(!mfws_onepass(&src, scan.handle + 1000, none, 1) && !mfws_onepass(&src, scan.handle, none, 0));
-   EXPECT(mfws_onepass(&src, scan.handle, none, 1) && !mfws_onepass(&src, scan.handle, none, 1));
+   EXPECT(!mfws_onepass(&src, &scan, none, 0));
+   EXPECT(mfws_onepass(&src, &scan, none, 1));
+   struct mfws_surface different = scan;
+   different.handle += 1000;
+   different.va += 64;
+   EXPECT(!mfws_onepass(&src, &different, none, 1));
    mfws_flush();
    NEXT();
    EXPECT(st.loads == 1 && st.load_addr[0] == src.va);
@@ -1142,7 +1233,7 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
 
    /* a later draw belongs to the next picture */
    mfws_draw(conn, &d);
-   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   EXPECT(mfws_onepass(&src, &scan, none, 1));
    mfws_draw(conn, &d);
    mfws_flush();
    at++;
@@ -1151,15 +1242,26 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
 
    /* earlier damage elsewhere: its tiles are loaded and stored without a draw */
    mfws_draw(conn, &d);
-   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   EXPECT(mfws_onepass(&src, &scan, far, 2));
    mfws_flush();
    NEXT();
-   EXPECT(st.stores == 2 && st.supertiles > one && st.supertiles < 8 && st.draws == 1);
+   EXPECT(st.stores == 3 && st.store_addr[2] == scan.va && st.supertiles > one && st.supertiles < 8 && st.draws == 1);
+
+   /* One job with a partially drawn edge, opaque interior and unchanged surroundings.
+    * All three reach scanout. Only the first two write back to the source. */
+   rect(v, 12, 12, 602, 394, 0, 0, 1, 1, white);
+   EXPECT(mfws_draw(conn, &d) && mfws_onepass(&src, &scan, all, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.draws == 1 && st.supertiles == full && st.loads == 2 && st.stores == 5);
+   EXPECT(st.store_addr[0] == src.va && st.store_addr[1] == scan.va);
+   EXPECT(st.store_addr[2] == src.va && st.store_addr[3] == scan.va);
+   EXPECT(st.store_addr[4] == scan.va);
 
    /* tiles an opaque draw replaces are not loaded */
    rect(v, 0, 0, SW, SH, 0, 0, 1, 1, white);
    mfws_draw(conn, &d);
-   EXPECT(mfws_onepass(&src, scan.handle, far, 2));
+   EXPECT(mfws_onepass(&src, &scan, far, 2));
    mfws_flush();
    NEXT();
    EXPECT(st.loads == 0 && st.stores == 2);
@@ -1168,17 +1270,28 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
    rect(v, 8, 8, 40, 40, 0, 0, 1, 1, white);
    mfws_clear(conn, &src, black);
    mfws_draw(conn, &d);
-   EXPECT(mfws_onepass(&src, scan.handle, none, 1));
+   EXPECT(mfws_onepass(&src, &scan, none, 1));
    mfws_flush();
    NEXT();
    EXPECT(st.loads == 0 && st.stores == 2 && st.supertiles > 100);
 
-   mfws_onepass_forget(scan.handle);
+   /* Once freed, the next batch has no implicit reference to the old buffer. */
    mfws_draw(conn, &d);
-   EXPECT(!mfws_onepass(&src, scan.handle, none, 1));
+   EXPECT(mfws_onepass(&src, &scan, none, 1));
+   mfws_onepass_forget(scan.handle);
+   NEXT();
+   EXPECT(st.stores == 2);
+   mfws_draw(conn, &d);
    mfws_flush();
    NEXT();
-   EXPECT(st.stores == 1);
+   EXPECT(st.stores == 1 && !cl_has_handle(&off->cl[at - 1], scan.handle, NULL));
+
+   /* No draw left to join. A full copy needs only a load and a store. */
+   EXPECT(mfws_copy_tiles(&src, &scan, all, 1));
+   mfws_flush();
+   NEXT();
+   EXPECT(st.draws == 0 && st.supertiles == full && st.loads == 1 && st.load_addr[0] == src.va);
+   EXPECT(st.stores == 1 && st.store_addr[0] == scan.va);
 
    /* with the batch gone, a job of its own loads the surface and stores the scanout buffer, only where needed */
    EXPECT(mfws_copy_tiles(&src, &scan, far, 2));
@@ -1204,7 +1317,8 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
    /* surfaces that differ are drawn, and nothing is queued for them */
    struct mfws_surface other = scan;
    other.height--;
-   EXPECT(!mfws_copy_tiles(&src, &other, none, 1) && !mfws_copy_tiles(&src, &src, none, 1) &&
+   EXPECT(!mfws_copy_tiles(&src, &other, none, 1) && !mfws_copy_tiles(&src, &short_buffer, none, 1) &&
+          !mfws_copy_tiles(&src, &src, none, 1) &&
           !mfws_copy_tiles(&src, &scan, none, 0));
    mfws_flush();
    EXPECT(off->cl_count == at);
@@ -1212,6 +1326,734 @@ test_scanout_copy(uint32_t conn, struct mf_offline *off)
 #undef EXPECT
    printf("scanout copy: %s\n", fails ? "FAILED" : "stores, loads and damage checked");
    g_fail += fails;
+}
+
+/* The ONE UP panel size. Alternate between two private targets with padded
+ * rows. Never acquire a display, map a desktop buffer or change a clock.
+ * The old shader, a dedicated tile transfer and a fused store all get the
+ * same motion. Compare the entire output, including the undrawn pixels. */
+static int
+scanout_bench(struct mf_iokit *io)
+{
+   enum { w = 1920, h = 1200, pitch = w * 4, padded = pitch + 64, samples = 15 };
+   if (!mfws_init_backend(&mf_iokit_ops, io, NULL, NULL))
+      return 2;
+   struct mf_bo *from = mf_bo_create(&g_dev, pitch * h, "test picture");
+   struct mf_bo *to[2] = { mf_bo_create(&g_dev, padded * h, "test first"),
+                           mf_bo_create(&g_dev, padded * h, "test second") };
+   if (!from || !to[0] || !to[1]) return 2;
+   struct mfws_surface src = surf(from, w, h, pitch, 4);
+   src.gpu_clean = src.no_post_sync = 1;
+   struct mfws_vertex rect_v[4], quad[4];
+   const float white[4] = {1,1,1,1}, black[4] = {0,0,0,1};
+   rect(quad, 0, 0, w, h, 0, 0, w, h, white);
+   int all[1][4] = { {0, 0, w, h} };
+   const char *names[] = {"shader", "tiles", "fused"};
+   int bad = 0;
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      // The display owns its scanout memory. Here we own CPU-mapped buffers
+      // instead. Flush the allocator's CPU writes before marking them clean.
+      for (unsigned i = 0; i < 2; ++i) {
+         memset(to[i]->map, 0x5a, padded * h);
+         if (!g_dev.ops->bo_sync(g_dev.backend, to[i])) return 2;
+      }
+      for (unsigned i = 0; i < w * h; ++i)
+         ((uint32_t *)from->map)[i] = tex_texel(i % w, i / w);
+      if (!g_dev.ops->bo_sync(g_dev.backend, from)) return 2;
+      uint64_t dt[samples];
+      unsigned source_errors = 0, copy_errors = 0, padding_errors = 0;
+      for (unsigned step = 0; step < samples + 2; ++step) {
+         struct mf_bo *buffer = to[step % 2];
+         struct mfws_surface dst = surf(buffer, w, h, padded, 4);
+         dst.gpu_clean = dst.no_post_sync = 1;
+         const unsigned x = step * 25;
+         rect(rect_v, x, 12, x+423, 394, 0, 0, 1, 1, white);
+         struct mfws_draw draw = {.dst = src, .fs = MFWS_FS_COLOR, .verts = rect_v,
+            .count = 4, .strip = 1, .clip_x1 = w, .clip_y1 = h};
+         uint64_t before = mf_perf_now_ns();
+         if (!mfws_draw(io->conn, &draw)) return 2;
+         if (mode == 2) {
+            if (!mfws_onepass(&src, &dst, all, 1)) return 2;
+         } else {
+            mfws_submit();
+            if (mode == 1) {
+               if (!mfws_copy_tiles(&src, &dst, all, 1)) return 2;
+            } else {
+               struct mfws_draw copy = {.dst = dst, .op = MFWS_OP_COPY_CLAMP, .in = {MFWS_IN_TEX},
+                  .tex = {src}, .write_mask = 15, .copy_edge = 1, .copy_rc = {0,0,w-1,h-1},
+                  .verts = quad, .count = 4, .strip = 1, .clip_x1 = w, .clip_y1 = h};
+               if (!mfws_clear(io->conn, &dst, black) || !mfws_draw(io->conn, &copy)) return 2;
+            }
+         }
+         mfws_flush();
+         uint64_t elapsed = mf_perf_now_ns() - before;
+         if (step >= 2) {
+            unsigned j = step - 2;
+            for (; j && dt[j-1] > elapsed; --j) dt[j] = dt[j-1];
+            dt[j] = elapsed;
+         }
+         if (!g_dev.ops->bo_sync(g_dev.backend, buffer) || !g_dev.ops->bo_sync(g_dev.backend, from)) return 2;
+         const uint32_t *pixels = buffer->map, *original = from->map;
+         for (unsigned row = 0; row < h; ++row) {
+            for (unsigned col = 0; col < w; ++col) {
+               const uint32_t expected = row >= 12 && row < 394 && col < x+423 ? 0xffffffffu : tex_texel(col,row);
+               const uint32_t a = original[row*w+col], b = pixels[row*(padded/4)+col];
+               if ((a != expected || a != b) && !source_errors && !copy_errors)
+                  printf("FAIL %s step %u at %u,%u: expected %08x, source %08x, copy %08x\n",
+                         names[mode], step, col, row, expected, a, b);
+               source_errors += a != expected;
+               copy_errors += b != a;
+            }
+            for (unsigned col = w; col < padded / 4; ++col)
+               padding_errors += pixels[row*(padded/4)+col] != 0x5a5a5a5au;
+         }
+      }
+      bad |= source_errors || copy_errors || padding_errors;
+      printf("%s %ux%u %u serial frames median %.2f ms worst %.2f ms, mismatches source %u copy %u padding %u\n",
+             names[mode], w, h, samples, dt[samples/2] / 1e6, dt[samples-1] / 1e6, source_errors, copy_errors, padding_errors);
+   }
+   return bad;
+}
+
+static bool
+check_single_fetch(void)
+{
+   const float white[] = {1,1,1,1}, tint[] = {.14f,.22f,.33f,.92f};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v,
+      .dst = {.width = 1250, .height = 800},
+      .tex = {{.width = 1250, .height = 800, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .linear = 1, .normalized = 1}}
+   };
+   rect(v, 0, 0, 1250, 800, 0, 0, 1, 1, white);
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_XRG)) return false;
+   /* Even an aligned sampled colour can differ by one code when its
+    * alpha is multiplied by a fractional opacity and rounded to BGRA8. */
+   for (unsigned fmt = 0; fmt < 2; ++fmt) {
+      d.tex[0].fmt = fmt ? MFWS_FMT_RGBA8 : MFWS_FMT_BGRA8;
+      for (unsigned over = 0; over < 2; ++over) {
+         d.blend = over ? MFWS_BLEND_SOVER : MFWS_BLEND_NONE;
+         if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+         for (unsigned i = 0; i < 4; ++i) {
+            v[i].a = .5f;
+            if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+            v[i].a = 1;
+            v[i].r = .5f;
+            if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+            v[i].r = 1;
+         }
+      }
+   }
+   d.blend = MFWS_BLEND_NONE;
+   d.tex[0].fmt = MFWS_FMT_BGRA8;
+   v[3].a = .8f;
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_XRG)) return false;
+   v[3].a = 1;
+   for (unsigned bpp = 1; bpp <= 2; ++bpp) {
+      d.tex[0].fmt = bpp == 1 ? MFWS_FMT_R8 : MFWS_FMT_RG8;
+      d.tex[0].bpp = bpp;
+      if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_AAAA)) return false;
+      d.blend = MFWS_BLEND_SOVER;
+      if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_AAAA)) return false;
+      d.blend = MFWS_BLEND_NONE;
+   }
+   d.tex[0].width = 1024;
+   d.tex[0].height = 512;
+   rect(v, 30, 43, 1054, 555, 1, 0, 0, 1, tint);
+   d.blend = MFWS_BLEND_SOVER;
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_AAAA)) return false;
+   d.tex[1] = d.tex[0];
+   d.tex[0].fmt = MFWS_FMT_BGRA8;
+   d.tex[0].bpp = 4;
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   for (int op = MFWS_OP_MUA; op <= MFWS_OP_M1A; ++op) {
+      if (!mfws_single_fetch(&d, 0, op, MFWS_IN_TEX) || !mfws_single_fetch(&d, 1, op, MFWS_IN_AAAA)) return false;
+      v[1].v1 += .25f / 512;
+      if (!mfws_single_fetch(&d, 0, op, MFWS_IN_TEX) || mfws_single_fetch(&d, 1, op, MFWS_IN_AAAA)) return false;
+      v[1].v1 -= .25f / 512;
+      v[3].u0 += .25f / 1024;
+      if (mfws_single_fetch(&d, 0, op, MFWS_IN_TEX) || !mfws_single_fetch(&d, 1, op, MFWS_IN_AAAA)) return false;
+      v[3].u0 -= .25f / 1024;
+   }
+   d.strip = 0;
+   if (mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_AAAA)) return false;
+   d.strip = 1;
+   d.tex[1].next_mix = .25f;
+   if (mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_AAAA)) return false;
+   d.tex[1].next_mix = 0;
+   d.dst.fmt = MFWS_FMT_RGBA16F;
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX) ||
+       !mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_AAAA)) return false;
+   /* Exact texel centres are enough when all four vertices stay on
+    * the same raster grid. Check both texture coordinate sets. */
+   const float top = (float)((1.0 - (double)0.9f) * 600.0);
+   d.dst.width = 1920;
+   d.dst.height = 1200;
+   rect(v, 120, top, 1144, 572, 0, 0, 1, 1, tint);
+   v[3].x += 0x1p-12f;
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_RRRR) ||
+       !mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_TEX)) return false;
+   v[3].x += 0x1p-12f;
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   v[3].x = 1144;
+   v[3].u1 = nextafterf(1, 0);
+   if (mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_TEX) ||
+       !mfws_single_fetch(&d, 0, MFWS_OP_MUA, MFWS_IN_TEX)) return false;
+   d.tex[0].cprog = 1;
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.tex[0].cprog = 0;
+   rect(v, 896, 0, 1920, 512, 0, 0, 1, 1, white);
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.width = 2048;
+   if (!mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   rect(v, -1, 0, 1023, 512, 0, 0, 1, 1, white);
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   rect(v, 0, 0, 1023, 512, 0, 0, 1, 1, white);
+   d.tex[0].width = 1023;
+   d.blend = MFWS_BLEND_NONE;
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.fmt = MFWS_FMT_BGRA8;
+   d.blend = MFWS_BLEND_SOVER;
+   d.tex[1].width = d.tex[0].width = 1023;
+   rect(v, 0, 0, 1023, 512, 0, 0, 1, 1, white);
+   return !mfws_single_fetch(&d, 1, MFWS_OP_MUA, MFWS_IN_AAAA) &&
+          !mfws_single_fetch(&d, 0, MFWS_OP_M1A, MFWS_IN_TEX) &&
+          !mfws_single_fetch(&d, 0, MFWS_OP_BLUR, MFWS_IN_TEX);
+}
+
+static bool
+check_interior_grid(void)
+{
+   const float white[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v, .blend = MFWS_BLEND_SOVER,
+      .dst = {.width = 1920, .height = 1200, .fmt = MFWS_FMT_BGRA8, .bpp = 4},
+      .tex = {{.handle = 1, .va = 0x4000, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .linear = 1, .normalized = 1,
+               .width = 1250, .height = 800, .pitch = 5056, .len = 5056 * 800}}
+   };
+   struct mfws_bgra_copy plan;
+   for (unsigned i = 0; i < 16; ++i) {
+      rect(v, 130, 205, 1380, 1005, 0, 0, 1, 1, white);
+      for (unsigned j = 0; j < 4; ++j) {
+         v[j].x += (i >> j) & 1 ? 0x1p-12f : -0x1p-12f;
+         v[j].y -= (i >> j) & 1 ? 0x1p-12f : -0x1p-12f;
+      }
+      if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan) ||
+          plan.bias + 205 * plan.pitch + 130 * 4 != 0) return false;
+      v[0].x = 130 + 0x1p-11f;
+      if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   }
+   rect(v, 0, 205, 1250, 1005, 0, 0, 1, 1, white);
+   v[3].x += 0x1p-12f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   rect(v, 130, 205, 1380, 1005, 0, 0, 1, 1, white);
+   d.dst.height = 4097; v[0].x += 0x1p-12f;
+   return !mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan);
+}
+
+static bool
+check_window_translation(void)
+{
+   const float white[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v, .blend = MFWS_BLEND_SOVER,
+      .dst = {.width = 1920, .height = 1200, .fmt = MFWS_FMT_BGRA8, .bpp = 4},
+      .tex = {{.handle = 1, .va = 0x4000, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .linear = 1, .normalized = 1,
+               .width = 1250, .height = 800, .pitch = 5056, .len = 5056 * 800}}
+   };
+   /* Translations near each side, then exactly at the guard and one
+    * pixel beyond. The original geometry always goes to rasterisation. */
+   static const int shifts[][3] = {
+      {-254,100,1}, {800,174,1}, {124,-183,1}, {21,608,1},
+      {-576,1,1}, {-577,1,0}, {1246,1,1}, {1247,1,0},
+      {1,1336,1}, {1,1337,0}
+   };
+   for (unsigned i = 0; i < sizeof(shifts)/sizeof(shifts[0]); ++i) {
+      const int x = shifts[i][0], y = shifts[i][1];
+      rect(v, x, y, x + 1250, y + 800, 0, 0, 1, 1, white);
+      struct mfws_bgra_copy p;
+      if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX) != shifts[i][2] ||
+          mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+      v[1].a = .5f;
+      if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+      v[1].a = 1; v[0].x += .25f;
+      if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   }
+   rect(v, -25, 4, 1225, 804, 0, 0, 1, 1, white);
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_XRG)) return false;
+   d.dst.height = 2049;
+   if (mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.height = 1200; d.tex[0].width = 1537;
+   rect(v, -25, 4, 1512, 804, 0, 0, 1, 1, white);
+   return !mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX);
+}
+
+static bool
+check_clip_filter(void)
+{
+   const float white[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v, .blend = MFWS_BLEND_SOVER,
+      .dst = {.fmt = MFWS_FMT_BGRA8, .bpp = 4},
+      .tex = {{.handle = 1, .va = 0x4000, .bo_offset = 8, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .linear = 1}}
+   };
+   /* Real V3D differences from replacing linear sampling at integer
+    * coordinates. The clipper can split a triangle at the viewport edge. */
+   static const struct { int w, h, x, y, sw, sh, u, t, dw, dh, normalized; } clips[] = {
+      {4096,31,3071,47,4096,60,0,5,4096,63,0}, {3200,31,2399,47,3200,64,0,5,3200,63,1},
+      {31,3200,0,2399,60,3200,5,0,63,3200,0}, {3200,31,-2496,33,3200,60,0,5,3200,63,0},
+      {3200,31,2496,0,3200,60,0,5,3200,63,0},
+      /* Even a whole normalized window must retain the requested filter when
+       * its translated vertices exceed the small-window bounds. */
+      {4096,31,3071,47,4096,31,0,0,4096,63,1}, {4096,31,-2049,0,4096,31,0,0,4096,63,1},
+      {31,4096,0,3071,31,4096,0,0,63,4096,1}, {3200,31,2496,0,3200,31,0,0,3200,63,1}
+   };
+   for (unsigned i = 0; i < sizeof(clips)/sizeof(clips[0]); ++i) {
+      const __typeof__(clips[0]) *c = &clips[i];
+      struct mfws_surface *s = &d.tex[0];
+      s->width = c->sw; s->height = c->sh; s->normalized = c->normalized;
+      s->pitch = ((4 * s->width + 63) & ~63u) + 4;
+      s->len = s->bo_offset + s->pitch * s->height;
+      d.dst.width = c->dw; d.dst.height = c->dh;
+      const float sx = c->normalized ? c->sw : 1, sy = c->normalized ? c->sh : 1;
+      for (int inside = 0; inside < 2; ++inside) {
+         int x = inside ? 0 : c->x, y = inside ? 0 : c->y;
+         rect(v, x, y, x + c->w, y + c->h, c->u / sx, c->t / sy,
+              (c->u + c->w) / sx, (c->t + c->h) / sy, white);
+         struct mfws_bgra_copy plan;
+         if (!mfws_stage_centres(&d, 0) ||
+             mfws_single_fetch(&d, 0, MFWS_OP_IMG, MFWS_IN_TEX) != inside ||
+             mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan) != inside) return false;
+      }
+   }
+   return true;
+}
+
+static bool
+check_bgra_tiles(void)
+{
+   const float white[] = {1,1,1,1};
+   uint8_t valid[] = {1,1,1,1,1,1};
+   struct mfws_vertex v[4], q[6];
+   struct mfws_draw d = {
+      .count = 6, .verts = q, .vok = valid, .blend = MFWS_BLEND_SOVER,
+      .dst = {.width = 1024, .height = 640, .fmt = MFWS_FMT_BGRA8, .bpp = 4},
+      .tex = {{.handle = 1, .va = 0x2000, .bo_offset = 28, .bpp = 4, .fmt = MFWS_FMT_BGRA8,
+               .width = 512, .height = 512, .pitch = 2112, .len = 28 + 2112 * 512, .linear = 1}}
+   };
+   struct mfws_bgra_copy plan;
+   static const unsigned index[] = {2,3,0,3,0,1};
+   for (unsigned i = 0; i < 128; i++) {
+      int x = (int)(i * 43 % 482), y = (int)(i * 37 % 350);
+      int u = i * 19 % 133, t = i * 7 % 250;
+      d.tex[0].normalized = i & 1;
+      float div = d.tex[0].normalized ? 512 : 1;
+      rect(v, x, y, x + 379, y + 261, u / div, t / div, (u + 379) / div, (t + 261) / div, white);
+      for (unsigned k = 0; k < 6; k++) q[k] = v[index[k]];
+      if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+      for (int r = y; r < y + 261; r++) {
+         for (int c = x; c < x + 379; c++) {
+            unsigned a = r * plan.pitch + c * 4 + plan.bias;
+            if (a != (r - y + t) * 2112u + (c - x + u) * 4 || a > plan.last) return false;
+         }
+      }
+   }
+   q[3].u0 = nextafterf(q[3].u0, 0);
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   q[3] = q[1];
+   q[5].x += .25f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   q[5] = v[index[5]];
+   valid[4] = 0;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   valid[4] = 1;
+   q[4].r = .99f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan)) return false;
+   q[4] = v[index[4]]; q[5] = q[0];
+   return !mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &plan);
+}
+
+static bool
+check_bgra_copy(void)
+{
+   const unsigned extents[] = {1, 257, 800, 1080, 1200, 1920, 4095, 8192};
+   for (unsigned j = 0; j < sizeof(extents) / sizeof(extents[0]); ++j) {
+      const unsigned n = extents[j];
+      const float s = 2.0f / n;
+      for (unsigned i = 0; i <= n; ++i) {
+         const float p[] = {nextafterf(i, INFINITY), nextafterf(i, -INFINITY), i - .25f, i + .25f};
+         for (unsigned k = 0; k < sizeof(p) / sizeof(p[0]); ++k) {
+            volatile float a = p[k] * s, b = i * s;
+            const int same = i && fmaf(p[k], s, -1) == fmaf(i, s, -1) && a - 1 == b - 1;
+            if (mfws_same_clip(p[k], i, n) != same) return false;
+         }
+      }
+   }
+   if (!mfws_same_clip(0, 0, 59) || mfws_same_clip(0x1.d8p-21f, 0, 59)) return false;
+   const float white[] = {1,1,1,1};
+   uint8_t valid[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v, .vok = valid,
+      .dst = {.width = 8192, .height = 8192, .fmt = MFWS_FMT_BGRA8, .bpp = 4},
+      .tex = {{.handle = 1, .va = 0x4000, .bo_offset = 68, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .normalized = 1}}
+   };
+   struct mfws_surface *s = &d.tex[0];
+   struct mfws_bgra_copy p;
+   for (unsigned w = 1; w <= 4096; ++w) {
+      const unsigned h = 1 + (w * 299u % 4096), x = 8192 - w, y = 8192 - h;
+      s->width = w;
+      s->height = h;
+      s->pitch = w & 1 ? 65536 : (w * 4 + 63) & ~63u;
+      s->len = s->bo_offset + h * s->pitch;
+      rect(v, x, y, x + w, y + h, 0, 0, 1, 1, white);
+      if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+      struct mfws_bgra_copy over;
+      d.blend = MFWS_BLEND_SOVER;
+      if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &over) ||
+          memcmp(&p, &over, sizeof(p))) return false;
+      d.blend = MFWS_BLEND_NONE;
+      for (unsigned i = 0; i < 5; ++i) {
+         const unsigned u = i == 4 ? w / 2 : i & 1 ? w - 1 : 0;
+         const unsigned t = i == 4 ? h / 2 : i & 2 ? h - 1 : 0;
+         const unsigned address = (y + t) * p.pitch + 4 * (x + u) + p.bias;
+         if (address != t * s->pitch + 4 * u || address > p.last ||
+             s->bo_offset + address + 4 > s->len || (i == 3 && address != p.last))
+            return false;
+      }
+   }
+   if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_XRG, &p)) return false;
+   s->len--;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   s->len++;
+   d.blend = MFWS_BLEND_SOVER;
+   if (!mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p) ||
+       mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_XRG, &p)) return false;
+   v[3].a = .9f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   v[3].a = 1;
+   d.blend = MFWS_BLEND_STATE;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   d.blend = MFWS_BLEND_NONE;
+   v[3].a = .9f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   v[3].a = 1;
+   v[2].u0 = .01f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   v[2].u0 = 0;
+   valid[1] = 0;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   valid[1] = 1;
+   for (unsigned i = 0; i < 4; ++i) v[i].x -= .5f;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   for (unsigned i = 0; i < 4; ++i) v[i].x += .5f;
+   d.write_mask = 3;
+   if (mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p)) return false;
+   d.write_mask = 15;
+   return mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_TEX, &p) &&
+          !mfws_plan_bgra_copy(&d, MFWS_OP_MUA, MFWS_IN_TEX, &p) &&
+          !mfws_plan_bgra_copy(&d, MFWS_OP_IMG, MFWS_IN_AAAA, &p);
+}
+
+static bool
+check_half_420(void)
+{
+   const float white[] = {1,1,1,1};
+   uint8_t valid[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v, .vok = valid,
+      .dst = {.width = 4096, .height = 2160, .fmt = MFWS_FMT_BGRA8},
+      .tex = {{.linear = 1, .normalized = 1}}
+   };
+   struct mfws_surface *s = &d.tex[0];
+   for (unsigned ten = 0; ten < 2; ++ten) {
+      s->bpp = ten + 1;
+      s->fmt = ten ? MFWS_FMT_X420 : MFWS_FMT_YCC_2P;
+      for (unsigned w = 8; w <= 4096; ++w) {
+         const unsigned h = 8 + (w * 19u % 2040) * 2;
+         s->width = w;
+         s->height = h;
+         s->pitch = s->alpha_pitch = (w * s->bpp + 63) & ~63u;
+         s->alpha_off = s->pitch * h;
+         s->c_width = (w + 1) / 2;
+         s->c_height = h / 2;
+         rect(v, 20, 60, 20 + s->c_width, 60 + s->c_height, 0, 0, 1, 1, white);
+         if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_XRG) != !(w & 1)) return false;
+         s->height++;
+         if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+      }
+   }
+   s->height--;
+   if (!mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   s->c_height *= 2; /* 4:2:2 */
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   s->c_height /= 2;
+   valid[1] = 0;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   valid[1] = 1;
+   v[0].u0 = 0.125f;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   v[0].u0 = 0;
+   v[3].x++;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   v[3].x--;
+   for (unsigned i = 0; i < 4; ++i) v[i].y += 0.5f;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   for (unsigned i = 0; i < 4; ++i) v[i].y -= 0.5f;
+   s->next_mix = 0.5f;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   s->next_mix = 0;
+   if (!mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.fmt = MFWS_FMT_RGBA16F;
+   d.dst.bpp = 8;
+   if (!mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.fmt = MFWS_FMT_RGBA16F_RAW;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   d.dst.fmt = MFWS_FMT_RGBA8;
+   d.dst.bpp = 4;
+   if (!mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   /* The 60-row matte on a 1200-row viewport has no exact float
+    * preimage. Both versions of the transform reconstruct the edge. */
+   d.dst.width = 1920;
+   d.dst.height = 1200;
+   s->width = 3840;
+   s->height = 2160;
+   s->c_width = 1920;
+   s->c_height = 1080;
+   s->pitch = s->alpha_pitch = 7680;
+   s->alpha_off = s->pitch * s->height;
+   const float top = (float)((1.0 - (double)0.9f) * 600.0);
+   rect(v, 0, top, 1920, 1140, 0, 0, 1, 1, white);
+   if (top == 60 || !mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_XRG)) return false;
+   d.dst.fmt = MFWS_FMT_RGBA16F;
+   d.dst.bpp = 8;
+   v[0].y += .001f;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   v[0].y = top;
+   v[0].x = .000001f;
+   if (mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   v[0].x = 0;
+   if (!mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_TEX)) return false;
+   return !mfws_half_420(&d, MFWS_OP_BLUR, MFWS_IN_TEX) &&
+          !mfws_half_420(&d, MFWS_OP_IMG, MFWS_IN_AAAA);
+}
+
+static bool
+check_texel_centres(void)
+{
+   const float white[] = {1,1,1,1};
+   struct mfws_vertex v[4];
+   struct mfws_draw d = {
+      .count = 4, .strip = 1, .verts = v,
+      .tex = {{.width = 1250, .height = 800, .bpp = 4, .fmt = MFWS_FMT_BGRA8, .linear = 1, .normalized = 1}}
+   };
+   rect(v, 50, 25, 1300, 825, 0, 0, 1, 1, white);
+   if (!mfws_stage_centres(&d, 0)) return false;
+   rect(v, -85, -90, 1165, 710, 1, 1, 0, 0, white);
+   if (!mfws_stage_centres(&d, 0)) return false;
+   v[3].x -= .125f;
+   if (mfws_stage_centres(&d, 0)) return false;
+   rect(v, 0, 0, 1250, 800, 0, 0, 1, .5f, white);
+   if (mfws_stage_centres(&d, 0)) return false;
+   rect(v, 0, 0, 1250, 800, 0, 0, 1, 1, white);
+   v[3].u0 = nextafterf(1, 0);
+   if (mfws_stage_centres(&d, 0)) return false;
+   /* In single precision 0.1f * 1250 rounds to exactly 125, even though
+    * 0.1f is not 1/10. The vertex proof must not round this value. */
+   rect(v, 0, 0, 125, 800, 0, 0, .1f, 1, white);
+   if (mfws_stage_centres(&d, 0)) return false;
+   /* Normalized clipping, reflections and a one-float change in scale.
+    * Odd dimensions are deliberate: 1/2 denotes a half-texel there. */
+   for (unsigned w = 1; w <= 8192; ++w) {
+      d.tex[0].width = w;
+      rect(v, -9, -3, w-9.f, 797, 1, 1, 0, 0, white);
+      if (!mfws_stage_centres(&d, 0)) return false;
+      rect(v, -9, 0, (int)(w/2)-9, 800, 0, 0, .5f, 1, white);
+      if (!!mfws_stage_centres(&d, 0) != !(w & 1)) return false;
+      rect(v, 2, 0, w+2, 800, 0, 0, nextafterf(1, 2), 1, white);
+      if (mfws_stage_centres(&d, 0)) return false;
+   }
+   d.tex[0].width = 1250;
+   d.tex[0].normalized = 0;
+   rect(v, 120, 45, 600, 800, 45, 15, 525, 770, white);
+   if (!mfws_stage_centres(&d, 0)) return false;
+   d.tex[0].next_mix = .25f;
+   if (mfws_stage_centres(&d, 0)) return false;
+   d.tex[0].next_mix = 0;
+   d.tex[0].fmt = MFWS_FMT_RGBA16F_RAW;
+   if (mfws_stage_centres(&d, 0)) return false;
+   d.tex[0].fmt = MFWS_FMT_RGBA8;
+   v[3].v0 += .25f;
+   if (mfws_stage_centres(&d, 0)) return false;
+   v[3].v0 = NAN;
+   return !mfws_stage_centres(&d, 0);
+}
+
+/* Compare the two-plane filter and its exact 2:1 case. A skipped third
+ * triangle selects the general shader without changing any drawn pixel.
+ * Alternate the order and exclude the readback from each timing. */
+static int
+half_420_bench(struct mf_iokit *io)
+{
+   if (!mfws_init_backend(&mf_iokit_ops, io, NULL, NULL)) return 2;
+   enum { samples = 9 };
+   const float white[] = {1,1,1,1};
+   const uint8_t valid[] = {1,1,1,1,0};
+   const unsigned sizes[][2] = {{1250,802}, {1920,1080}, {3840,2160}};
+   uint32_t seed = 0xbcb03719u;
+   for (unsigned mode = 0; mode < 10; ++mode) {
+      const bool ten = mode & 1, panel = mode >= 6, f16 = mode >= 8;
+      const unsigned size = panel ? 2 : mode / 2;
+      const uint32_t w = sizes[size][0], h = sizes[size][1], dw = w / 2, dh = h / 2;
+      const uint32_t bpp = f16 ? 8 : 4, rows = panel ? 1200 : dh, matte = (rows - dh) / 2;
+      const uint32_t pitch = (w * (ten ? 2 : 1) + 63) & ~63u, cpitch = pitch + 64, dp = (dw * bpp + 77) & ~63u;
+      const uint32_t length = pitch * h + cpitch * dh;
+      struct mf_bo *from = mf_bo_create(&g_dev, length, "synthetic 420");
+      struct mf_bo *to = mf_bo_create(&g_dev, dp * rows, "test composite");
+      uint32_t *first = malloc(dp * rows);
+      if (!from || !to || !first) return 2;
+      for (unsigned i = 0; i < length/4; ++i) {
+         seed ^= seed << 13;
+         seed ^= seed >> 17;
+         seed ^= seed << 5;
+         ((uint32_t *)from->map)[i] = ten ? seed & 0xffc0ffc0u : seed;
+      }
+      if (!g_dev.ops->bo_sync(g_dev.backend, from)) return 3;
+      struct mfws_surface s = surf(from, w, h, pitch, ten ? 2 : 1), dst = surf(to, dw, rows, dp, bpp);
+      if (f16) dst.fmt = MFWS_FMT_RGBA16F;
+      s.len = length;
+      s.fmt = ten ? MFWS_FMT_X420 : MFWS_FMT_YCC_2P;
+      s.alpha_off = pitch * h;
+      s.alpha_pitch = cpitch;
+      s.c_width = dw;
+      s.c_height = dh;
+      s.linear = s.normalized = s.gpu_clean = s.no_post_sync = 1;
+      dst.gpu_clean = dst.no_post_sync = 1;
+      mfws_ycc_matrix(s.ycc, 0, .2126, .0722, 0);
+      struct mfws_vertex v[5] = {0};
+      const float top = panel ? (float)((1.0 - (double)0.9f) * 600.0) : 0;
+      rect(v, 0, top, dw, matte + dh, 0, 0, 1, 1, white);
+      struct mfws_draw d = {
+         .dst = dst, .tex = {s}, .op = MFWS_OP_IMG, .in = {MFWS_IN_XRG, MFWS_IN_WHT},
+         .verts = v, .vok = valid, .strip = 1, .clip_x1 = (int)dw, .clip_y1 = (int)rows, .unbounded = f16
+      };
+      uint64_t dt[2][samples];
+      for (unsigned pair = 0; pair < samples + 2; ++pair) {
+         for (unsigned step = 0; step < 2; ++step) {
+            unsigned half = step ^ (pair & 1u);
+            d.count = half ? 4 : 5;
+            if (!!mfws_half_420(&d, d.op, d.in[0]) != half) return 4;
+            memset(to->map, 0x5a, dp * rows);
+            if (!g_dev.ops->bo_sync(g_dev.backend, to)) return 3;
+            uint64_t start = mf_perf_now_ns();
+            if (!mfws_draw(io->conn, &d)) return 5;
+            mfws_flush();
+            uint64_t elapsed = mf_perf_now_ns() - start;
+            if (pair >= 2) {
+               unsigned k = pair - 2;
+               while (k && dt[half][k-1] > elapsed) {
+                  dt[half][k] = dt[half][k-1];
+                  --k;
+               }
+               dt[half][k] = elapsed;
+            }
+            if (!g_dev.ops->bo_sync(g_dev.backend, to)) return 3;
+            const uint32_t *result = to->map;
+            for (unsigned i = 0; i < dp*rows/4; ++i) {
+               const unsigned row = i / (dp/4);
+               const bool padding = row < matte || row >= matte + dh || i % (dp/4) >= dw * (bpp / 4);
+               const bool opaque = f16 ? !(i & 1) || (result[i] >> 16) == 0x3c00 : (result[i] >> 24) == 255;
+               if ((step && first[i] != result[i]) || (padding ? result[i] != 0x5a5a5a5au : !opaque)) {
+                  printf("FAIL %s %ux%u pair %u at %u,%u\n", ten ? "x420" : "420v", w, h, pair, i % (dp/4), i / (dp/4));
+                  return 1;
+               }
+            }
+            if (!step) memcpy(first, result, dp * rows);
+         }
+      }
+      printf("PASS %s %ux%u to %ux%u %s general %.2f ms, half %.2f ms\n",
+             ten ? "x420" : "420v", w, h, dw, rows, f16 ? "RGBA16F" : "BGRA8",
+             dt[0][samples/2]/1e6, dt[1][samples/2]/1e6);
+      free(first);
+      mf_bo_destroy(&g_dev, to);
+      mf_bo_destroy(&g_dev, from);
+   }
+   return 0;
+}
+
+/* Compare an aligned image with the same strip followed by a skipped triangle.
+ * The unusable final vertex prevents a proof of alignment so the latter runs
+ * the original bilinear filter. Both submit exactly two triangles to V3D. */
+static int
+image_bench(struct mf_iokit *io)
+{
+   enum { w = 1250, h = 800, pitch = (w*4 + 63) & ~63, samples = 19 };
+   if (!mfws_init_backend(&mf_iokit_ops, io, NULL, NULL))
+      return 2;
+   struct mf_bo *from = mf_bo_create(&g_dev, pitch * h, "test texture");
+   struct mf_bo *to = mf_bo_create(&g_dev, pitch * h, "test composite");
+   if (!from || !to) return 2;
+   memset(from->map, 0, pitch*h);
+   for (unsigned y = 0; y < h; ++y)
+      for (unsigned x = 0; x < w; ++x)
+         ((uint32_t *)from->map)[y*(pitch/4)+x] = tex_texel(x, y);
+   if (!g_dev.ops->bo_sync(g_dev.backend, from)) return 2;
+   struct mfws_surface src = surf(from, w, h, pitch, 4), dst = surf(to, w, h, pitch, 4);
+   src.linear = src.normalized = src.gpu_clean = src.no_post_sync = 1;
+   dst.gpu_clean = dst.no_post_sync = 1;
+   struct mfws_vertex v[5] = {0};
+   const uint8_t valid[5] = {1,1,1,1,0};
+   const float white[] = {1,1,1,1};
+   const char *names[] = {"bilinear", "centres", "reflected", "fractional", "zoom"};
+   int bad = 0;
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      memset(to->map, 0x5a, pitch*h);
+      if (!g_dev.ops->bo_sync(g_dev.backend, to)) return 2;
+      const float scale = mode == 4 ? .5f : 1, dx = mode == 3 ? .25f/w : 0;
+      rect(v, 0, 0, w, h, dx, mode == 2 ? 1 : 0, scale+dx, mode == 2 ? 0 : scale, white);
+      struct mfws_draw d = {
+         .dst = dst, .op = MFWS_OP_IMG, .in = {MFWS_IN_TEX}, .tex = {src}, .verts = v,
+         .vok = valid, .count = mode == 0 ? 5 : 4, .strip = 1, .clip_x1 = w, .clip_y1 = h
+      };
+      if (!!mfws_stage_centres(&d, 0) != (mode == 1 || mode == 2)) return 2;
+      uint64_t dt[samples];
+      for (unsigned i = 0; i < samples + 2; ++i) {
+         uint64_t start = mf_perf_now_ns();
+         if (!mfws_draw(io->conn, &d)) return 2;
+         mfws_flush();
+         uint64_t elapsed = mf_perf_now_ns() - start;
+         if (i >= 2) {
+            unsigned j = i-2;
+            while (j && dt[j-1] > elapsed) { dt[j] = dt[j-1]; --j; }
+            dt[j] = elapsed;
+         }
+      }
+      if (!g_dev.ops->bo_sync(g_dev.backend, to)) return 2;
+      const struct rtex r = {from->map, w, h, pitch, MFWS_FMT_BGRA8, 0, 1};
+      const uint32_t *pixels = to->map;
+      unsigned errors = 0;
+      for (unsigned y = 0; y < h; ++y)
+         for (unsigned x = 0; x < pitch/4; ++x) {
+            uint32_t expected = 0x5a5a5a5au;
+            if (x < w) {
+               if (mode < 3) expected = tex_texel(x, mode == 2 ? h-1-y : y);
+               else {
+                  float c[4];
+                  ref_sample(&r, (x+.5f)*scale + dx*w, (y+.5f)*scale, c);
+                  expected = pack(c[0], c[1], c[2], c[3]);
+               }
+            }
+            errors += !close_px(pixels[y*(pitch/4)+x], expected, x < w && mode >= 3);
+         }
+      printf("%s %ux%u %u frames median %.2f ms worst %.2f ms, mismatches %u\n",
+             names[mode], w, h, samples, dt[samples/2] / 1e6, dt[samples-1] / 1e6, errors);
+      bad |= errors != 0;
+   }
+   return bad;
 }
 
 /* 64x64 output on a subregion of a 1080p half-float composite.
@@ -1795,6 +2637,12 @@ check_draw_dependencies(void)
 int
 main(int argc, char **argv)
 {
+   if (!check_texel_centres() || !check_single_fetch() || !check_half_420() ||
+       !check_bgra_copy() || !check_bgra_tiles() || !check_clip_filter() || !check_interior_grid() ||
+       !check_window_translation()) {
+      fprintf(stderr, "FAIL image sample coordinates\n");
+      return 1;
+   }
    if (!check_draw_dependencies()) {
       fprintf(stderr, "FAIL desktop draw dependencies\n");
       return 1;
@@ -1811,6 +2659,12 @@ main(int argc, char **argv)
          return 2;
       }
       conn = kio.conn;
+      if (argc > 2 && !strcmp(argv[2], "--scanout"))
+         return scanout_bench(&kio);
+      if (argc > 2 && !strcmp(argv[2], "--image"))
+         return image_bench(&kio);
+      if (argc > 2 && !strcmp(argv[2], "--half"))
+         return half_420_bench(&kio);
       if (argc > 2 && !strcmp(argv[2], "--blur"))
          return blur_bench(conn);
    } else {
@@ -3336,6 +4190,31 @@ main(int argc, char **argv)
          }
          t->alpha_off += 2;
          if (mfws_draw(conn, &d)) return 1;
+
+         /* 2:1 420v and x420, including padding bits and unequal pitches.
+          * Reuse the random planes, with both odd and even chroma widths
+          * and the minimum 8x8 input. Check all four edges against the
+          * scalar bilinear sampler and leave the gaps untouched. */
+         t->alpha_off = 2048;
+         const unsigned size[][2] = {{16,8}, {15,7}, {4,4}, {13,5}};
+         for (unsigned i = 0; i < 8; ++i) {
+            const unsigned ten = i & 1, w = size[i/2][0], h = size[i/2][1];
+            const unsigned left = 64 + (i % 4) * 16, top = 16 + (i / 4) * 8;
+            rect(quad, left, top, left+w, top+h, 0, 0, 1, 1, white);
+            t->width = 2*w; t->height = 2*h; t->c_width = w; t->c_height = h;
+            t->bpp = ten + 1;
+            t->fmt = ten ? MFWS_FMT_X420 : MFWS_FMT_YCC_2P;
+            if (i & 2) mfws_ycc_matrix(t->ycc, 0, .299, .114, 1);
+            else mfws_ycc_matrix(t->ycc, 0, .2126, .0722, 0);
+            if (!mfws_half_420(&d, d.op, d.in[0]) || !mfws_draw(conn, &d)) return 1;
+            const struct rtex src = { y9_src[0]->map, 2*w, 2*h, 64, t->fmt, 0, 1,
+                                      (const uint8_t *)y9_src[0]->map+2048, 128, t->ycc, w, h };
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+               float o[4];
+               ref_sample(&src, 2*x+1, 2*y+1, o);
+               ref_y9[(top+y)*Y9_W+left+x] = pack(o[0], o[1], o[2], 1);
+            }
+         }
       }
       /* must decline: a chroma plane at an odd offset (pairs would straddle words), one past the BO,
        * and a raw-texel pass (blur) on a 2-plane source */
@@ -3579,6 +4458,7 @@ main(int argc, char **argv)
       sb += compare_region("w8 ycc yuvf full 2x", y8_dst->map, ref_y8, Y8_W, 0, 32, 64, 64, 2) > 0;
       sb += compare_region("w8 gbgr422 raw 2x", y8_dst->map, ref_y8, Y8_W, 64, 32, 128, 64, 2) > 0;
       sb += compare_region("x420 709 10-bit", y9_dst->map, ref_y9, Y9_W, 96, 0, 128, 16, 2) > 0;
+      sb += compare_region("420v and x420 2:1", y9_dst->map, ref_y9, Y9_W, 64, 16, 128, 32, 2) > 0;
       sb += compare_region("w9 420v 709 2x lin", y9_dst->map, ref_y9, Y9_W, 0, 0, 64, 32, 2) > 0;
       sb += compare_region("w9 420f 601 1:1 nn", y9_dst->map, ref_y9, Y9_W, 64, 0, 96, 16, 2) > 0;
       sb += compare_region("w9 422v 601 2x lin", y9_dst->map, ref_y9, Y9_W, 0, 32, 64, 64, 2) > 0;
@@ -3595,6 +4475,7 @@ main(int argc, char **argv)
       test_clearfold_synctrack(conn, &off);
       test_mip_levels(conn, &off);
       test_scanout_copy(conn, &off);
+      test_scanout_tiles(conn, &off);
       if (argc == 3) {
          struct mf_perf_counters c;
          mf_perf_take_reset(&c);

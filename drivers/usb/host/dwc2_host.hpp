@@ -32,9 +32,37 @@ enum class Speed : uint8_t { high, full, low }; // as in the port register
 
 enum class Result : uint8_t { done, stalled, no_response, overrun, bus_error, aborted, timeout, late };
 
+// Boot totals by direction. A short input packet is valid. An incomplete
+// write is a failed transaction. Keep cancellation separate from data loss.
+struct StreamCounts {
+    uint64_t completed{}, bytes{}, missed{}, failed{}, cancelled{};
+    void add(Result result, uint32_t actual, bool short_write, uint32_t count = 1) noexcept {
+        if (result == Result::done && !short_write) {
+            ++completed;
+            bytes += actual;
+        } else if (result == Result::late) missed += count;
+        else if (result == Result::aborted) cancelled += count;
+        else failed += count;
+    }
+};
+static_assert(sizeof(StreamCounts) == 40);
+
+// Standard device requests used by AppleUSB20HostController while it holds
+// the address lock. Never apply this policy to streaming or class traffic.
+constexpr bool enumerating(const uint8_t *setup) noexcept {
+    return (setup[0] == 0 && setup[1] == 5) || (setup[0] == 0x80 && setup[1] == 6);
+}
+
+constexpr bool oneup_hub(const uint8_t *setup, const uint8_t *data, unsigned length) noexcept {
+    // WCH CH338, hub class, 1a86:809e. No string descriptors are needed.
+    return setup[0] == 0x80 && setup[1] == 6 && setup[3] == 1 && length == 18 &&
+           data[0] == 18 && data[1] == 1 && data[4] == 9 &&
+           data[8] == 0x86 && data[9] == 0x1a && data[10] == 0x9e && data[11] == 0x80;
+}
+
 namespace reg {
 using namespace dwc2::reg;
-constexpr uint32_t periodic_fifo = 0x100, frame_interval = 0x404, frame = 0x408, channels = 0x414,
+constexpr uint32_t periodic_fifo = 0x100, host_config = 0x400, frame_interval = 0x404, frame = 0x408, channels = 0x414,
                    channel_mask = 0x418, port = 0x440;
 constexpr uint32_t channel(unsigned n) noexcept { return 0x500 + 0x20 * n; }
 // Within a channel
@@ -166,6 +194,9 @@ public:
         uint8_t errors, naks;
         bool ended_data; // only those with data
         bool toggle, halted, stopped, paused;
+        // Nonzero while orphaned DMA owns the buffer. Expiry stops
+        // fallback polling only. It never gives ownership back.
+        uint64_t dma_poll_until;
         bool started;    // the hub has the transaction and owes its result
         bool rest;       // or maybe only the rest of it
         uint32_t pieces; // bytes of its data so far
@@ -186,10 +217,12 @@ public:
         uint32_t loaded;
         Stage stage;
         uint64_t deadline;
+        uint32_t last_fault;
 
     public:
         const Target &where() const noexcept { return target; }
         bool idle() const noexcept { return !first; }
+        uint32_t fault() const noexcept { return last_fault; }
     };
 
     Host(Io &registers, Client &owner, Hardware hardware) noexcept : io(registers), client(owner), hw(hardware) {}
@@ -270,11 +303,24 @@ public:
                 break;
             }
     }
-    // Only a control endpoint learns its real packet size later, before it is used again.
+    // Work loop only, after halt. A timed-out channel still owns this pipe's DMA
+    // buffer, even after close. A late halt or a complete core reset
+    // retires that ownership. Never retain the request or pipe in an IRQ.
+    bool dma_idle(Pipe &p) noexcept {
+        if (!p.dma_poll_until) return true;
+        Guard guard(io);
+        if (!running) return false;
+        for (unsigned n = 0; n < hw.channels; ++n)
+            if (channel[n].stuck == p.memory.bytes && channel_still_busy(n)) return false;
+        p.dma_poll_until = 0;
+        return true;
+    }
+    // Alternate settings can also change the number of packets per microframe.
     void adjust(Pipe &p, const Target &target) noexcept {
         halt(p);
         drain(p);
         p.target.packet = target.packet;
+        p.target.burst = target.burst;
         p.target.interval = target.interval;
         rewind(p);
         release(p);
@@ -344,7 +390,7 @@ public:
             return;
         }
         p.paused = false;
-        set_deadline(p);
+        if (!pending_control(p)) set_deadline(p);
         release(p);
     }
 
@@ -357,7 +403,7 @@ public:
     Port port() noexcept {
         Guard guard(io);
         const uint32_t value = running ? io.rd32(reg::port) : 0;
-        return {(value & bit::connected) != 0, up, (value & bit::suspended) != 0, speed};
+        return {(value & bit::connected) != 0, up, (up && !frames_run) || (value & bit::suspended) != 0, speed};
     }
     bool changed() noexcept {
         Guard guard(io);
@@ -389,7 +435,10 @@ public:
             Guard guard(io);
             up = false;
             if (!running) return false;
-            if ((stuck || babbled) && !(bring_up() && settle(reg::port, bit::connected, bit::connected))) return false;
+            bool restart = babbled;
+            for (unsigned n = 0; n < hw.channels; ++n)
+                if (channel_still_busy(n)) restart = true;
+            if (restart && !(bring_up() && settle(reg::port, bit::connected, bit::connected))) return false;
             change_port(bit::suspended, bit::port_reset);
         }
         io.sleep(milliseconds < 50 ? 50 : milliseconds); // USB 2.0, 7.1.7.5: at least 50 ms from a root port
@@ -410,20 +459,32 @@ public:
         up = false;
         if (running) io.wr32(reg::port, port_value() | bit::enabled); // writing 1 turns the port off
     }
+    // Quiesce only an unconfigured root hub on its own idle default pipe.
+    // This is the ordinary USB link resume sequence, with the hub retaining
+    // both power and its assigned address. No downstream devices exist yet.
+    bool prepare_hub(Pipe &p) noexcept {
+        if (pipes != &p || p.next || p.first || p.paused || p.stopped || p.target.type != Type::control ||
+            p.target.speed != Speed::high || !p.target.address || p.target.number || !up || !frames_run)
+            return false;
+        suspend();
+        io.sleep(100);
+        return resume();
+    }
     void suspend() noexcept {
         for (Pipe *p = pipes; p; p = p->next) halt(*p);
         Guard guard(io);
-        if (!up) return;
+        if (!up || !frames_run) return;
         keep_time();
         frames_run = false;
-        wake_up = false;
         change_port(0, bit::suspended);
+        schedule(); // drop an outstanding SOF interrupt from the wake line
     }
     bool resume() noexcept {
         {
             Guard guard(io);
             if (!running || !up) return false;
-            change_port(0, bit::resume);
+            if (frames_run && !(io.rd32(reg::port) & bit::suspended)) return true;
+            change_port(bit::suspended, bit::resume);
         }
         io.sleep(20); // USB 2.0, 7.1.7.7
         {
@@ -435,7 +496,12 @@ public:
             Guard guard(io);
             if (up) start_frames(speed);
         }
-        for (Pipe *p = pipes; p; p = p->next) release(*p);
+        for (Pipe *p = pipes; p; p = p->next) {
+            // Apple starts powering the hub's ports on its default pipe
+            // before it reopens the other endpoints on a background wake.
+            if (p->target.type == Type::control) p->paused = false;
+            release(*p);
+        }
         return up;
     }
 
@@ -461,10 +527,11 @@ private:
         uint32_t bytes, packets; // as programmed
         uint32_t data;           // what a split moves
         uint8_t flight;          // isochronous only
-        bool stopping, stuck;
+        bool stopping;
         bool second;             // a complete-split
         uint64_t since;          // frame
         uint64_t due, begun;     // periodic splits only
+        const uint8_t *stuck;    // base of the bounce buffer still owned after a halt timeout
     };
     struct Guard {
         Io &io;
@@ -479,6 +546,7 @@ private:
     static constexpr unsigned most_errors = 3; // USB 2.0, 8.6.4 and 10.2.6
     // Control and bulk leave two channels for the endpoints that are due at a certain time.
     static constexpr unsigned kept_channels = 2;
+    static constexpr uint32_t halt_poll_us = 100000;
 
     Io &io;
     Client &client;
@@ -487,7 +555,7 @@ private:
     Pipe *turn{}; // the last control or bulk pipe that got a channel
     Channel channel[most_channels]{};
     uint32_t mask{};
-    bool running{}, up{}, frames_run{}, connection_change{}, device_lost{}, babbled{}, stuck{}, attention{};
+    bool running{}, up{}, frames_run{}, connection_change{}, device_lost{}, babbled{}, attention{};
     bool wake_up{};
     Speed speed{};
     uint64_t frame{}, frame_time{}, bias{};
@@ -529,6 +597,8 @@ private:
         rest(25); // until the role has changed, RM0090, 35.12.2
         if (!settle(reg::events, bit::host_mode, bit::host_mode)) return false;
         io.wr32(reg::clocks, 0);
+        // Select the 60 MHz UTMI PHY and allow high-speed negotiation.
+        change(reg::host_config, 7u, 0u);
         io.wr32(reg::receive_fifo, hw.receive_words);
         io.wr32(reg::transmit_fifo(0), hw.transmit_words << 16 | hw.receive_words);
         io.wr32(reg::periodic_fifo, hw.periodic_words << 16 | (hw.receive_words + hw.transmit_words));
@@ -540,12 +610,16 @@ private:
         if (!settle(reg::reset, bit::flush_transmit, 0)) return false;
         io.wr32(reg::reset, bit::flush_receive);
         if (!settle(reg::reset, bit::flush_receive, 0)) return false;
+        // FIFO flush and AHB idle alone do not retire a still-enabled channel.
+        for (unsigned n = 0; n < hw.channels; ++n)
+            if (channel[n].stuck && (io.rd32(reg::channel(n) + reg::ch_control) & bit::ch_enable)) return false;
+        io.barrier();
         for (unsigned n = 0; n < hw.channels; ++n) {
             io.wr32(reg::channel(n) + reg::ch_mask, 0);
             io.wr32(reg::channel(n) + reg::ch_events, ~0u);
             channel[n] = {};
         }
-        stuck = babbled = false;
+        babbled = false;
         io.wr32(reg::channel_mask, (1u << hw.channels) - 1);
         io.wr32(reg::otg_events, ~0u);
         io.wr32(reg::events, ~0u);
@@ -622,8 +696,9 @@ private:
         const uint32_t value = io.rd32(reg::port);
         if (!(value & bit::enabled)) return false;
         const auto found = static_cast<Speed>((value >> 17) & 3);
-        // Clocks of the PHY's 60 MHz from one frame to the next
-        change(reg::frame_interval, 0xffff, found == Speed::high ? 7500 : 60000);
+        // HFIR is the reload value of a counter that includes zero. A 60 MHz
+        // PHY still runs for exactly 7500 clocks per high speed microframe.
+        change(reg::frame_interval, 0xffff, found == Speed::high ? 7499 : 59999);
         up = true;
         device_lost = false;
         start_frames(found);
@@ -640,32 +715,50 @@ private:
         if (value & bit::ch_enable) io.wr32(offset, value | bit::ch_disable);
     }
 
+    // A channel can finish after the halt timeout. Require a hardware halt
+    // before reuse, even if its interrupt hasn't been delivered yet.
+    bool channel_still_busy(unsigned n) noexcept {
+        if (channel[n].stuck) channel_event(n);
+        return channel[n].stuck;
+    }
+
     // Takes the pipe off the bus, with what it has done so far. A transaction that is under way ends first, which
     // takes a frame at most.
     void halt(Pipe &p) noexcept {
-        {
-            Guard guard(io);
-            p.stopped = true;
-            // A split ends by itself, and a hub that has a transaction still gets to hand out its result.
-            for (unsigned n = 0; n < hw.channels; ++n)
-                if (channel[n].pipe == &p && !split(p)) stop_channel(n);
-        }
-        for (unsigned waited = 0; waited < 3000; waited += 10) {
-            {
-                Guard guard(io);
-                if (!under_way(p)) return;
-            }
-            io.delay(10);
-        }
-        // Without a device there are no frames, and the channel can stay on. The next reset takes it back.
         Guard guard(io);
+        p.stopped = true;
+        // A split ends by itself, and a hub that has a transaction still gets to hand out its result.
+        for (unsigned n = 0; n < hw.channels; ++n)
+            if (channel[n].pipe == &p && !split(p)) stop_channel(n);
+        for (unsigned waited = 0;; waited += 10) {
+            if (!under_way(p)) break;
+            // A halt can precede interrupt delivery. Consume only this pipe's
+            // channels, leaving wake and connection events to the filter.
+            const uint32_t pending = io.rd32(reg::channels);
+            for (unsigned n = 0; n < hw.channels; ++n)
+                if ((pending & (1u << n)) && channel[n].pipe == &p) channel_event(n);
+            if (!under_way(p) || waited == 3000) break;
+            if (split(p)) schedule();
+            io.unlock();
+            io.delay(10);
+            io.lock();
+        }
+        // A missing frame or disconnect can strand a flight. Close the gap in the ISO
+        // completion ring without reading data still owned by hardware.
         p.started = false;
         p.channel = none;
-        for (auto &f : p.flight) f = {};
+        for (auto &f : p.flight)
+            if (f.active) {
+                f.bytes = 0;
+                land(p, f, Result::late);
+            }
         for (unsigned n = 0; n < hw.channels; ++n)
             if (channel[n].pipe == &p) {
+                stop_channel(n);
+                io.wr32(reg::channel(n) + reg::ch_mask, bit::ch_halted);
                 channel[n].pipe = nullptr;
-                channel[n].stuck = stuck = true;
+                channel[n].stuck = p.memory.bytes;
+                p.dma_poll_until = io.now() + halt_poll_us;
             }
     }
     bool under_way(const Pipe &p) const noexcept {
@@ -676,6 +769,9 @@ private:
     void release(Pipe &p) noexcept {
         Guard guard(io);
         if (p.paused) return;
+        // A long pause may have consumed the entire original polling
+        // window. Give a masked late halt a bounded chance after resume.
+        if (p.dma_poll_until) p.dma_poll_until = io.now() + halt_poll_us;
         p.stopped = false;
         schedule();
     }
@@ -684,9 +780,11 @@ private:
         const uint32_t base = reg::channel(n), cause = io.rd32(base + reg::ch_events);
         auto &c = channel[n];
         if (!(cause & bit::ch_halted)) {
-            // The controller stops by itself in all cases but this one.
-            if (cause & bit::ch_bus_error && c.pipe) {
-                io.wr32(base + reg::ch_mask, bit::ch_halted);
+            // DMA can repeat a high-speed control IN after a NAK until
+            // the end of the microframe. Leave the NAK latched for
+            // progress(), but interrupt only once until the channel stops.
+            if (cause & (bit::ch_bus_error | bit::ch_nak) && c.pipe) {
+                io.wr32(base + reg::ch_mask, bit::ch_halted | (cause & bit::ch_bus_error ? 0 : bit::ch_bus_error));
                 stop_channel(n);
             }
             return;
@@ -696,9 +794,12 @@ private:
         auto *p = c.pipe;
         const auto was = c;
         c = {};
-        if (!p) return;
-        p->channel = none;
         io.barrier();
+        if (!p) {
+            attention = true;
+            return;
+        }
+        p->channel = none;
         const uint32_t size = io.rd32(base + reg::ch_size);
         if (p->target.type == Type::isochronous) flight_progress(*p, was, cause, size);
         else if (split(*p)) split_progress(*p, was, cause, size);
@@ -722,10 +823,18 @@ private:
         if (cause & bit::ch_bus_error) return end_slot(p, Result::bus_error);
         if (cause & bit::ch_stall) return end_slot(p, Result::stalled);
         if (cause & bit::ch_babble) return end_slot(p, Result::overrun);
-        if (cause & (bit::ch_error | bit::ch_toggle)) return strike(p);
+        if (cause & (bit::ch_error | bit::ch_toggle)) {
+            if (p.target.type == Type::control && p.target.speed == Speed::high) {
+                if (!p.last_fault)
+                    p.last_fault = (io.rd32(reg::frame) & 0xffff0000) | (uint32_t(s.stage) << 12) | (cause & 0xfff);
+                p.due = frames() + 1;
+            }
+            return strike(p);
+        }
         // A device that isn't ready gets three tries in a frame. Without a pause it would cause an interrupt for
         // every packet it refuses.
-        if (cause & (bit::ch_nak | bit::ch_nyet) && !p.target.periodic() && ++p.naks >= 3) {
+        if (cause & (bit::ch_nak | bit::ch_nyet) && !p.target.periodic() &&
+            ((p.target.speed == Speed::high && p.target.type == Type::control) || ++p.naks >= 3)) {
             p.naks = 0;
             p.due = frames() + 1;
         }
@@ -885,7 +994,9 @@ private:
         arrived(p, bytes, s.in && bytes < p.target.packet);
     }
     static Memory pieces(const Pipe &p) noexcept {
-        return p.memory.at(p.target.slots() * p.target.stride());
+        // Alternate settings may shrink the packet size. Keep split
+        // scratch after the last live slot, including its original pitch.
+        return p.slot[p.target.slots() - 1].memory.at(p.target.stride());
     }
     // Whether an older transaction of the same hub is still being asked for in this microframe.
     bool overtakes(const Pipe &p, uint64_t begun, uint64_t now) const noexcept {
@@ -910,7 +1021,12 @@ private:
 
     // Isochronous transactions
 
-    uint64_t frame_of(uint64_t microframe) const noexcept { return (microframe - bias) / per_frame(); }
+    uint64_t frame_of(uint64_t microframe) const noexcept {
+        // A request left queued over suspend can predate the new frame
+        // origin. Keep it late, allowing one frame for the split lead-in.
+        const uint64_t relative = microframe - bias;
+        return static_cast<int64_t>(relative) > 0 ? relative / per_frame() : 1;
+    }
     // The last microframe with a complete-split (USB 2.0, 11.18.4, 3c), counted from the start-split.
     static uint32_t last_piece(const Pipe &p) noexcept {
         const uint32_t first = p.start / microframe_bytes, last = (p.start + p.cost - 1) / microframe_bytes + 1;
@@ -953,7 +1069,7 @@ private:
             if (f.due == now + 1 && !(f.started && overtakes(p, f.begun, now))) send_flight(p, f);
         }
         if (started) return;
-        while (p.taken != p.filled && !p.stopped && !p.paused) {
+        while (p.taken != p.filled && !p.stopped && !p.paused && !p.dma_poll_until) {
             auto &s = p.slot[p.taken % p.target.slots()];
             const uint64_t due = frame_of(s.when) + (split(p) ? p.start / microframe_bytes : 0) - (split(p) ? 1 : 0);
             if (due > now + 1) {
@@ -1071,6 +1187,10 @@ private:
         p.errors = 0;
         p.started = p.rest = false;
         attention = true;
+        // Keep high-speed endpoint zero away from the hub's EOF2 window.
+        // Hand the next stage to the scheduler on a fresh microframe.
+        if (p.target.speed == Speed::high && p.target.type == Type::control)
+            p.due = frames() + 1;
         if (result != Result::done) {
             p.ended = s.request;
             p.ended_data = false;
@@ -1093,7 +1213,8 @@ private:
     }
 
     bool waiting(const Pipe &p) const noexcept {
-        return p.run != p.filled && p.channel == none && !p.halted && (p.started || (!p.stopped && !p.paused));
+        return p.run != p.filled && p.channel == none && !p.dma_poll_until && !p.halted &&
+               (p.started || (!p.stopped && !p.paused));
     }
 
     // Gives the free channels to the pipes that are due, and picks the cheapest way to be back for the others: the
@@ -1193,6 +1314,9 @@ private:
         x.packets = x.data ? (x.data + t.packet - 1) / t.packet : 1;
         // A complete-split asks for the result only, so it has no data for the device.
         x.bytes = s.in ? x.packets * t.packet : x.second ? 0 : x.data;
+        // A high-speed control status stage always has one DATA1 packet
+        // and no data, including the IN handshake after SET_ADDRESS.
+        if (t.speed == Speed::high && s.stage == Stage::status) x.bytes = 0;
         x.pid = s.stage == Stage::setup ? setup_packet : s.stage == Stage::status || p.toggle ? data1 : data0;
         // With splits this is how often the controller tries again after an error (RM0090, HCCHAR).
         x.multi = !t.periodic() ? 1 : splits ? 3 : x.packets;
@@ -1205,27 +1329,33 @@ private:
     int send(Pipe &p, const Packet &x, unsigned kept) noexcept {
         unsigned free = 0, n = 0;
         for (unsigned i = hw.channels; i-- > 0;)
-            if (!channel[i].pipe && !channel[i].stuck) {
+            if (!channel[i].pipe && !channel_still_busy(i)) {
                 ++free;
                 n = i;
             }
         if (free <= kept) return none;
 
         const auto &t = p.target;
-        channel[n] = {&p, x.bytes, x.packets, x.data, 0, false, false, x.second, frames(), x.due, x.begun};
+        channel[n] = {&p, x.bytes, x.packets, x.data, 0, false, x.second, frames(), x.due, x.begun, nullptr};
         const uint32_t base = reg::channel(n);
         io.wr32(base + reg::ch_events, ~0u);
-        io.wr32(base + reg::ch_mask, bit::ch_halted | bit::ch_bus_error);
+        const bool pace = t.type == Type::control && t.speed == Speed::high && x.in && x.bytes;
+        io.wr32(base + reg::ch_mask, bit::ch_halted | bit::ch_bus_error | (pace ? bit::ch_nak : 0));
+        const uint32_t endpoint =
+            uint32_t(t.address) << 22 | static_cast<uint32_t>(t.type) << 18 |
+            (t.speed == Speed::low ? bit::ch_low_speed : 0) | (x.in ? bit::ch_in : 0) |
+            uint32_t(t.number) << 11 | (t.type == Type::control && x.pid == setup_packet ? 8u : t.packet);
+        // Stage address, direction and packet size before the transfer on
+        // a reused high-speed control channel. Set CHENA only after DMA.
+        if (t.type == Type::control && t.speed == Speed::high)
+            io.wr32(base + reg::ch_control, endpoint);
         io.wr32(base + reg::ch_split, !split(p) ? 0 : bit::split | x.split | (x.second ? bit::split_complete : 0) |
                                                           uint32_t(t.hub) << 7 | t.hub_port);
         io.wr32(base + reg::ch_size, x.pid << 29 | x.packets << 19 | x.bytes);
         io.wr32(base + reg::ch_dma, x.address);
         io.barrier();
         io.wr32(base + reg::ch_control,
-                bit::ch_enable | (t.periodic() && x.due & 1 ? bit::ch_odd : 0) | uint32_t(t.address) << 22 |
-                    x.multi << 20 | static_cast<uint32_t>(t.type) << 18 |
-                    (t.speed == Speed::low ? bit::ch_low_speed : 0) | (x.in ? bit::ch_in : 0) |
-                    uint32_t(t.number) << 11 | t.packet);
+                bit::ch_enable | (t.periodic() && x.due & 1 ? bit::ch_odd : 0) | x.multi << 20 | endpoint);
         return static_cast<int>(n);
     }
 
@@ -1245,9 +1375,11 @@ private:
             next = p->next;
             drain(*p);
             if (gone) end_all(*p, Result::no_response);
-            else if (p->first && p->deadline && !p->paused && now >= p->deadline) end_first(*p, Result::timeout);
+            else if (deadline_active(*p) && now >= p->deadline) end_first(*p, Result::timeout);
             fill(*p);
-            if (p->first && p->deadline && !p->paused && p->deadline < wake) wake = p->deadline;
+            if (deadline_active(*p) && p->deadline < wake) wake = p->deadline;
+            if (p->first && (p->target.type == Type::control || now < p->dma_poll_until) &&
+                !p->paused && now + 2000 < wake) wake = now + 2000;
         }
         Guard guard(io);
         attention = false;
@@ -1269,6 +1401,7 @@ private:
         if (p.first == &request) set_deadline(p);
         fill(p);
         Guard guard(io);
+        if (p.dma_poll_until && p.first == &request) p.dma_poll_until = io.now() + halt_poll_us;
         schedule();
     }
     void begin(Pipe &p, Request *request) noexcept {
@@ -1276,12 +1409,33 @@ private:
         p.loaded = 0;
         p.stage = p.target.type == Type::control ? Stage::setup : Stage::data;
     }
+    static bool pending_control(const Pipe &p) noexcept {
+        return p.first && p.target.type == Type::control;
+    }
+    // Hub-port creation can be waiting on a control request while power
+    // management pauses the pipe. Preserve the original deadline in that case.
+    static bool deadline_active(const Pipe &p) noexcept {
+        return p.first && p.deadline && (!p.paused || pending_control(p));
+    }
     void set_deadline(Pipe &p) noexcept {
-        p.deadline = p.first && p.first->timeout ? io.now() + uint64_t(p.first->timeout) * 1000 : 0;
+        uint32_t ms = p.first ? p.first->timeout : 0;
+        if (pending_control(p) && (enumerating(p.first->setup) || (p.first->setup[0] & 0x7f) == 0x23)) {
+            // A missing camera must not hold the hub port through system sleep.
+            if (!ms || ms > 5000) ms = 5000;
+            if (p.target.speed == Speed::high && enumerating(p.first->setup)) {
+                Guard guard(io);
+                p.last_fault = 0;
+                // Allow at least 2 ms of address recovery without blocking
+                // the work loop or the interrupt and audio endpoints.
+                if (frames_run) p.due = frames() + (!p.target.address ? 401 : p.first->setup[3] == 1 ? 81 : 17);
+            }
+        }
+        p.deadline = ms ? io.now() + uint64_t(ms) * 1000 : 0;
     }
 
     // Cuts requests into slots as long as there are free ones. A control endpoint works on one request at a time.
     void fill(Pipe &p) noexcept {
+        if (!dma_idle(p)) return;
         if (p.target.type == Type::isochronous) return fill_transactions(p);
         const bool control = p.target.type == Type::control;
         while (p.loading && p.filled - p.drained < p.target.slots() && !(control && p.loading != p.first)) {
@@ -1431,7 +1585,7 @@ private:
     // goes on from there.
     void rewind(Pipe &p) noexcept {
         const bool timed = p.target.type == Type::isochronous;
-        if (p.run != p.filled && !timed) {
+        if (p.run != p.filled && !timed && !p.dma_poll_until) {
             auto &s = p.slot[p.run % p.target.slots()];
             if (s.request && s.stage == Stage::data && s.actual) keep(s);
         }

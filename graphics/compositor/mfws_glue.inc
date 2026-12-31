@@ -741,10 +741,10 @@ static void rv_gpu_onepass_pair(PectinV3DTexture *src, PectinV3DTexture *dst) {
 }
 /* Convert in the open job. rects, n as from rv_sd_take (n < 0: everything). 0: not done. */
 static int rv_gpu_onepass(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
-    struct mfws_surface s;
-    if (!rv_gpu_surface(&s, src, 1, NULL)) return 0;
+    struct mfws_surface s, t;
+    if (!rv_gpu_surface(&s, src, 1, NULL) || !rv_gpu_surface(&t, dst, 1, NULL)) return 0;
     int all[1][4] = { { 0, 0, (int)src->_width, (int)src->_height } };
-    if (!mfws_onepass(&s, dst->_boHandle, n < 0 ? all : rects, n < 0 ? 1 : n)) return 0;
+    if (!mfws_onepass(&s, &t, n < 0 ? all : rects, n < 0 ? 1 : n)) return 0;
     rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
     return 1;
 }
@@ -752,8 +752,9 @@ static int rv_gpu_onepass(PectinV3DTexture *src, PectinV3DTexture *dst, int rect
 /* Copy the tiles around the changed rectangles as a job of its own, without a shader. 0: not done. */
 static int rv_gpu_copy_tiles(PectinV3DTexture *src, PectinV3DTexture *dst, int rects[][4], int n) {
     struct mfws_surface s, t;
+    int all[1][4] = { { 0, 0, (int)src->_width, (int)src->_height } };
     if (!mfws_enabled() || !rv_gpu_surface(&s, src, 1, NULL) || !rv_gpu_surface(&t, dst, 1, NULL) ||
-        !mfws_copy_tiles(&s, &t, rects, n)) return 0;
+        !mfws_copy_tiles(&s, &t, n < 0 ? all : rects, n < 0 ? 1 : n)) return 0;
     rv_tex_mark_gpu_wrote(dst, gIsWindowServer ? 1 : 0);
     return 1;
 }

@@ -101,6 +101,7 @@ SOURCES = [
     "usb_host.cpp",
     "oneup_native.cpp",
     "power_supply.cpp",
+    "oneup_battery.cpp",
     "bluetooth_cyw43455.cpp",
     "sdio_bcm2712.cpp",
     "sdio_bcm2712_dat1.cpp",
@@ -364,10 +365,14 @@ def main() -> None:
         f"-I{here}", *[f"-I{d}" for d in source_dirs],
         f"-I{build}",
     ]
-    # Fit the drivers in the fixed image budget. Header and discovery code
-    # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
+    # Fit the drivers in the fixed image budget. Keep startup and service
+    # registration compact. V3D and the SD card host use -Os. The active
+    # ONE UP NVMe path keeps -O2, with room for bounded ISP completion checks.
     compact = {
+        "root_search.cpp", "cpu_report.cpp",
         "oneup_native.cpp",
+        "oneup_battery.cpp", "power_supply.cpp",
+        "wifi_native_registry.cpp", "v3d_service.cpp",
         "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "ioaudio.cpp", "dummy_audio.cpp",
@@ -375,11 +380,11 @@ def main() -> None:
         "keystore_identity.cpp", "nvstore_ean.cpp",
     }
     size_opt_sources = {
-        "v3d_service.cpp", "v3d71_hw.cpp",
-        "cyw43455_firmware.cpp", "wifi_native_registry.cpp",
+        "sdhci_bcm2712.cpp",
+        "v3d71_hw.cpp", "cyw43455_firmware.cpp",
         "wifi_native_join_worker.cpp", "wifi_native_wpa2.cpp",
         "display_iommu.cpp", "isp_tiles.cpp", "isp.cpp", "hevc_engine.cpp", "hevc_service.cpp", "hevc_check.c", "hevc_regs.c", "hevc_layout.c",
-        "usb_host.cpp",
+        "usb_host.cpp", "usb_device.cpp",
     }
     active_sources = [s for s in SOURCES if not (native_wifi and s == "cyw43455_debug.cpp")]
     for src_name in (*active_sources, *(NATIVE_WIFI_SOURCES if native_wifi else ())):

@@ -10,6 +10,12 @@ enum Register : uint32_t {
     status = 0x1c, queue_sizes = 0x24, submissions = 0x28, completions = 0x30
 };
 constexpr unsigned admin_depth = 32, io_depth = 64;
+// Only the two tested ring sizes are accepted. A missing or unrecognised
+// pectin_nvme_qd keeps the original queue sizes on every platform.
+constexpr unsigned compact_depth = 16;
+constexpr unsigned data_depth(unsigned requested) {
+    return requested == compact_depth ? compact_depth : io_depth;
+}
 constexpr unsigned entry_sizes = (6 << 16) | (4 << 20);
 static_assert(sizeof(Command) == (1 << 6) && sizeof(Completion) == (1 << 4));
 
@@ -45,7 +51,7 @@ struct QueueAddresses {
 // must remain untouched until the controller accepts Set Features.
 // With MSI-X the host must not use INTMS and INTMC (NVMe base specification 3.1.4).
 template<class IO, class Wait, class Prepare, class Publish, class Submit>
-bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit) {
+bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit, unsigned depth = io_depth) {
     io.wr32(config, 0);
     if (!wait(false)) return false;
 
@@ -62,8 +68,8 @@ bool start(IO &io, Wait wait, Prepare prepare, Publish publish, Submit submit) {
     if (!wait(true) || !submit(request_pair())) return false;
 
     const auto data = prepare(1);
-    return submit(create(Queue::completion, io_depth, data.completion)) &&
-           submit(create(Queue::submission, io_depth, data.submission));
+    return submit(create(Queue::completion, depth, data.completion)) &&
+           submit(create(Queue::submission, depth, data.submission));
 }
 
 } // namespace pectin::nvme::protocol

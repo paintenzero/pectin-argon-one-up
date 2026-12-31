@@ -2164,8 +2164,14 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
    }
 }
 
+enum tile_work {
+   TILE_LOAD_DRAW,
+   TILE_OVERWRITE,
+   TILE_COPY_ONLY,
+};
+
 static void
-emit_generic_tile_list(struct mf_job *job, bool covered)
+emit_generic_tile_list(struct mf_job *job, enum tile_work work)
 {
    if (job->general) {
       emit_general_tile_list(job, 0);
@@ -2184,7 +2190,7 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
     * switches from loading to rendering. */
    mf_cl_emit(cl, TILE_COORDINATES_IMPLICIT, coords);
    const uint32_t img_fmt = job->has_color ? rt_img_format(s->format) : V3D_OUTPUT_IMAGE_FORMAT_RGBA8;
-   if (job->has_color && job->load == MF_LOAD_LOAD && !covered) {
+   if (job->has_color && job->load == MF_LOAD_LOAD && work != TILE_OVERWRITE) {
       mf_cl_emit(cl, LOAD_TILE_BUFFER_GENERAL, load) {
          load.buffer_to_load = RENDER_TARGET_0;
          load.address = mf_addr(s->bo, s->offset);
@@ -2226,7 +2232,7 @@ emit_generic_tile_list(struct mf_job *job, bool covered)
 
    bool has_store = emit_zs_stores(job, cl, 0);
    if (job->has_color) {
-      if (!job->copy_only) {
+      if (!job->copy_only && work != TILE_COPY_ONLY) {
          mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
             store.buffer_to_store = RENDER_TARGET_0;
             store.address = mf_addr(s->bo, s->offset);
@@ -2370,8 +2376,10 @@ job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect
       if (empty || (uint32_t)r.x1 > job->bb_x1) job->bb_x1 = (uint32_t)r.x1;
       if (empty || (uint32_t)r.y1 > job->bb_y1) job->bb_y1 = (uint32_t)r.y1;
    }
-   if (job->tile_cover)
+   if (job->tile_cover) {
+      memcpy(job->cover_drawn, job->cover_touch, sizeof(job->cover_drawn));
       touch_supertiles(job, rects, n);
+   }
    return true;
 }
 
@@ -2379,6 +2387,82 @@ bool
 mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n)
 {
    return job->draw_count && job_copy(job, copy, rects, n);
+}
+
+/* For a full, filtered image stored twice, shorter tiles improve locality.
+ * The scheduler only knows this is a two-store pass when it adds the copy.
+ * No tile coordinates have been emitted yet. Never change a partial pass,
+ * the layout of a linked job or a job using a coverage grid. */
+void
+mf_job_short_scanout(struct mf_job *j, struct mf_job_pool *pool)
+{
+   const struct mf_surface *a = &j->color, *b = &j->copy;
+   if (!j->pooled || !pool || j->failed || j->dev->devinfo->ver != 71 ||
+       j->load != MF_LOAD_CLEAR || j->general || j->render_bbox_only || j->tile_cover || j->cover_draws ||
+       j->has_zs || j->has_color1 || j->msaa || j->counted || j->layers != 1 ||
+       !j->has_color || !j->has_copy || j->copy_only || !j->draw_count ||
+       j->tile_w != 64 || j->tile_h != 64 || j->width != 1920 || j->draw_tiles_x != 30 ||
+       j->draw_tiles_y != DIV_ROUND_UP_U(j->height, 64) ||
+       (j->height != 1200 && j->height != 1080) ||
+       a->width != j->width || a->height != j->height || b->width != j->width || b->height != j->height ||
+       a->format != MF_FORMAT_BGRA8_UNORM || b->format != a->format ||
+       a->tiling != MF_TILING_RASTER || b->tiling != a->tiling || a->stride != b->stride ||
+       a->offset || b->offset || !a->bo || !b->bo || a->bo->handle == b->bo->handle ||
+       (a->stride != 7680 && a->stride != 7744 && a->stride != 8192) ||
+       a->stride * j->height > a->bo->size || b->stride * j->height > b->bo->size ||
+       !j->tile_alloc || !j->tile_state || j->tile_alloc == j->tile_state || j->bo_count > MF_MAX_JOB_BOS ||
+       pool->tile_alloc != j->tile_alloc || pool->tile_state != j->tile_state ||
+       !j->bcl_bo || pool->bcl != j->bcl_bo || !j->bcl.base || j->bcl.base != j->bcl_bo->map ||
+       mf_cl_offset(&j->rcl) != 0)
+      return;
+
+   /* Repack only the original binning prologue. A different encoding
+    * stays intact. The RCL is generated later from the same dimensions. */
+   const unsigned at = mf_packet_length(NUMBER_OF_LAYERS);
+   uint8_t expected[mf_packet_length(TILE_BINNING_MODE_CFG)];
+   struct mf_packet_struct(TILE_BINNING_MODE_CFG) cfg = { mf_packet_header(TILE_BINNING_MODE_CFG) };
+   cfg.width_in_pixels = j->width;
+   cfg.height_in_pixels = j->height;
+   cfg.log2_tile_width = log2_tile_size(j->tile_w);
+   cfg.log2_tile_height = log2_tile_size(j->tile_h);
+   mf_packet_pack(TILE_BINNING_MODE_CFG)(NULL, expected, &cfg);
+   if (mf_cl_offset(&j->bcl) < at + sizeof(expected) || memcmp(j->bcl.base + at, expected, sizeof(expected)))
+      return;
+
+   /* The slot has already retired. Neither of these two scratch buffers
+    * is referenced by a draw. Keep both originals if allocation fails. */
+   const uint32_t rows = DIV_ROUND_UP_U(j->height, 32);
+   const uint32_t tiles = rows * j->draw_tiles_x;
+   const uint32_t ta = ALIGN_U(tiles * 64, 4096) + 8192 + 512 * 1024;
+   if (pool->tiles < tiles) {
+      struct mf_bo **a_slot = NULL, **s_slot = NULL;
+      for (uint32_t i = 0; i < j->bo_count; i++) {
+         if (j->bos[i] == j->tile_alloc) a_slot = &j->bos[i];
+         if (j->bos[i] == j->tile_state) s_slot = &j->bos[i];
+      }
+      if (!a_slot || !s_slot)
+         return;
+      struct mf_bo *alloc = mf_bo_create_ex(j->dev, ta, "tile_alloc", false);
+      if (!alloc)
+         return;
+      struct mf_bo *state = mf_bo_create_ex(j->dev, tiles * 256, "TSDA", false);
+      if (!state || alloc->size < ta || state->size < tiles * 256) {
+         mf_bo_destroy(j->dev, alloc);
+         mf_bo_destroy(j->dev, state);
+         return;
+      }
+      mf_bo_destroy(j->dev, pool->tile_alloc);
+      mf_bo_destroy(j->dev, pool->tile_state);
+      *a_slot = j->tile_alloc = pool->tile_alloc = alloc;
+      *s_slot = j->tile_state = pool->tile_state = state;
+      pool->tiles = tiles;
+   }
+   if (pool->tile_alloc->size < ta || pool->tile_state->size < tiles * 256)
+      return;
+   j->tile_h = 32;
+   j->draw_tiles_y = rows;
+   cfg.log2_tile_height = log2_tile_size(j->tile_h);
+   mf_packet_pack(TILE_BINNING_MODE_CFG)(NULL, j->bcl.base + at, &cfg);
 }
 
 bool
@@ -2705,7 +2789,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
 
    const bool cover = cover_usable(job);
    if (!cover)
-      emit_generic_tile_list(job, false);
+      emit_generic_tile_list(job, TILE_LOAD_DRAW);
 
    /* supertile range: everything, or only what the draws can touch */
    uint32_t sx0 = 0, sy0 = 0, sx1 = fw, sy1 = fh;
@@ -2744,21 +2828,27 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
     * cmd_buffer_emit_render_pass_layer_rcl) with its own generic tile list */
    const uint32_t nlayers = job->general && job->layers > 1 ? job->layers : 1;
    uint32_t ncover = 0;
-   /* tilecover: the touched supertiles, first the ones that need their old contents, then the
-    * overwritten ones with a tile list that does not load. Each group gets its own tile list base and
-    * generic list, the sequence a layered pass already uses. */
-   for (int covered = 0; cover && covered < 2; covered++) {
+   /* Each group gets its own tile list base and generic list as in a layered pass.
+    * An opaque overwrite can skip the load. A tile needed only to refresh the
+    * scanout copy can skip the store back to the unchanged render target. */
+   const enum tile_work last = job->has_copy ? TILE_COPY_ONLY : TILE_OVERWRITE;
+   for (enum tile_work work = TILE_LOAD_DRAW; cover && work <= last; work++) {
       bool first = true;
       for (uint32_t b = 0; b < fw * fh; b++) {
          const uint32_t bit = 1u << (b % 32);
-         if (!(job->cover_touch[b / 32] & bit) || !!(job->cover_full[b / 32] & bit) != covered)
+         if (!(job->cover_touch[b / 32] & bit))
+            continue;
+         enum tile_work selected = job->cover_full[b / 32] & bit ? TILE_OVERWRITE : TILE_LOAD_DRAW;
+         if (job->has_copy && !(job->cover_drawn[b / 32] & bit))
+            selected = TILE_COPY_ONLY;
+         if (selected != work)
             continue;
          if (first) {
             if (ncover)
                mf_cl_emit(rcl, MULTICORE_RENDERING_TILE_LIST_SET_BASE, list) {
                   list.address = mf_addr(job->tile_alloc, 0);
                }
-            emit_generic_tile_list(job, covered);
+            emit_generic_tile_list(job, work);
             first = false;
          }
          mf_cl_emit(rcl, SUPERTILE_COORDINATES, coords) {
@@ -2769,7 +2859,7 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
       }
    }
    if (cover && !ncover)
-      emit_generic_tile_list(job, false); /* nothing to draw: the single supertile below */
+      emit_generic_tile_list(job, TILE_LOAD_DRAW); /* nothing to draw: the single supertile below */
    /* General passes keep their normal load/store list. Only skip coordinates
     * when every draw supplied a conservative mask for the same attachment. */
    const bool sparse = job->general && job->tile_cover && job->render_bbox_only && all_load &&

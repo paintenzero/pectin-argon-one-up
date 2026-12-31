@@ -73,6 +73,8 @@ test-hevc:
 	build/tests/hevc/layout
 	xcrun clang -std=c11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror tests/hevc/pace.c media/hevc/src/pace.c -o build/tests/hevc/pace
 	build/tests/hevc/pace
+	xcrun clang -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror tests/hevc/registration.c -framework CoreFoundation -o build/tests/hevc/registration
+	build/tests/hevc/registration
 	sh tests/hevc/overlap.sh
 	xcrun clang -std=c11 -O2 -Wall -Werror -Wl,-dead_strip tests/hevc/contexts.c -o build/tests/hevc/contexts
 	build/tests/hevc/contexts > build/tests/hevc/commands.bin

@@ -488,11 +488,10 @@ main(void)
    CHECK(draws == 40 && at - first >= 4 && at - first < 20);
 
    /* the display copy joins the job although a pass drew last */
-   mfws_onepass_pair(&A, &scan);
    int damage[1][4] = { { 600, 300, 650, 350 } };
    rect(&A);
    pass(&A, true);
-   CHECK(mfws_onepass(&A, scan.handle, damage, 1));
+   CHECK(mfws_onepass(&A, &scan, damage, 1));
    pass(&A, true);
    mfws_flush();
    CHECK(mfrp_finish(&ticket));

@@ -17,6 +17,11 @@ enum {
     MH_SEL_WAIT = 35,    // in: scalar session, serial, timeout_us  out: scalar[0] state, [1] us
     MH_SEL_CLOSE = 36,   // in: scalar session
     MH_SEL_CONVERT = 38, // in: struct mh_convert    out: scalar[0] us in the camera processor. Returns when done.
+    // Explicit, exact half-size x420 conversion for uncropped 3840x2160 Main 10.
+    // mh_convert describes the entire INPUT and the two 1920x1080 OUTPUT plane layouts.
+    // Ordinary MH_SEL_CONVERT and the version 3 structures have their original meaning.
+    MH_SEL_CONVERT_HALF = 39,
+    MH_CAP_HALF_4K10 = 1u,       // mh_caps.features. Older version 3 kernels return zero.
     MH_MAX_FRAMES = 20, MH_MAX_BITSTREAMS = 4, MH_MAX_REFS = 16,
     MH_MAX_CONVERSIONS = 2,      // calls at once per session. The hardware takes them one by one, in order of arrival.
     MH_MAX_FIFO = 8192,          // entries. Larger pictures are refused.
@@ -27,7 +32,7 @@ struct mh_caps {
     uint32_t version;
     uint32_t available;          // 1 only when a decode can be accepted now. 0 after quarantine.
     uint32_t max_width, max_height, max_luma, max_depth;
-    uint32_t max_sessions, reserved;
+    uint32_t max_sessions, features;
 };
 // Frames and bitstream buffers are V3D BOs that this same client created with
 // CREATE_BO. The kernel checks owner and size, pins them and holds them until

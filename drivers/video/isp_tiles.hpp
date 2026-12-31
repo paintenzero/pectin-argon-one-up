@@ -10,21 +10,24 @@ struct Tile {                           // read by the hardware
     uint16_t input_x, input_y, input_width, input_height;
     uint32_t unused1[8];
     uint16_t cut_left[2], cut_right[2], cut_top[2], cut_bottom[2];
-    uint16_t unused2[12];
+    uint16_t phase_x[3][2], phase_y[3][2]; // downscaler [component][branch]
     uint16_t cut_width[2], cut_height[2];
-    uint16_t unused3[12];
+    uint16_t filter_x[3][2], filter_y[3][2]; // resampler [component][branch]
     uint16_t output_x[2], output_y[2], output_width[2], output_height[2];
     uint32_t output[2][2];              // luma of both outputs, then chroma
     uint32_t unused4;
 };
-static_assert(sizeof(Tile)==160 && __builtin_offsetof(Tile,cut_left)==52 && __builtin_offsetof(Tile,cut_width)==92 &&
+static_assert(sizeof(Tile)==160 && __builtin_offsetof(Tile,cut_left)==52 && __builtin_offsetof(Tile,phase_x)==68 &&
+              __builtin_offsetof(Tile,phase_y)==80 && __builtin_offsetof(Tile,cut_width)==92 &&
+              __builtin_offsetof(Tile,filter_x)==100 && __builtin_offsetof(Tile,filter_y)==112 &&
               __builtin_offsetof(Tile,output_x)==124 && __builtin_offsetof(Tile,output)==140);
 struct Picture {
     uint32_t depth;                     // 8 or 10
     uint32_t width, height;             // as decoded
     uint32_t pitch;                     // bytes from one 128-byte column to the next, for both planes
-    uint32_t x, y, shown_width, shown_height;
+    uint32_t x, y, shown_width, shown_height;   // shown dimensions are always the output
     uint32_t stride[2];                 // of the linear planes, with 10 bits in the high end of 16
+    bool half=false;                    // only for MH_SEL_CONVERT_HALF
 };
 inline constexpr uint32_t max_tiles=16;     // of 64, enough for 4096x4096
 // The number of tiles, or 0 if the hardware cannot do it.

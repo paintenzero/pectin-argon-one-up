@@ -6,11 +6,32 @@
 #include "diagnostics.hpp"
 #include "address_index.hpp"
 #include "buffer_use.hpp"
+#include "buffer_clear.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 
 using namespace pectin::v3d::diagnostics;
+
+static void clear_buffers() {
+    constexpr size_t edge = 64, largest = 32769;
+    alignas(edge) static uint8_t bytes[3 * edge + largest];
+    auto check = [&](size_t offset, size_t n) {
+        auto *start = bytes + offset;
+        std::memset(start, 0xa5, edge + n + edge);
+        pectin::v3d::clear_new_buffer(start + edge, n);
+        for (size_t i = 0; i < edge; ++i) {
+            assert(start[i] == 0xa5);
+            assert(start[edge + n + i] == 0xa5);
+        }
+        for (size_t i = 0; i < n; ++i) assert(start[edge + i] == 0);
+    };
+    constexpr size_t sizes[] = {4095, 4096, 4097, 16383, 16384, 16385, 32767, 32768, largest};
+    for (size_t offset = 0; offset < edge; ++offset) {
+        for (size_t n = 0; n <= 256; ++n) check(offset, n);
+        for (size_t n : sizes) check(offset, n);
+    }
+}
 
 static void timing() {
     for (unsigned fail = 0; fail <= 9; ++fail) {
@@ -536,6 +557,7 @@ static void releases() {
 }
 
 int main() {
+    clear_buffers();
     releases();
     // A full desktop leaves clients their slots, and the other way round.
     assert(pectin_queue_room(256, 0, 0) && pectin_queue_room(256 + 63, 63, 0));

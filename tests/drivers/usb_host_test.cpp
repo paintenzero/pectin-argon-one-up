@@ -323,13 +323,14 @@ struct Bus {
     uint64_t time = 1000; // microseconds
     uint64_t frame_end = 0;
     uint32_t count = 0x3f00; // frames so far
-    unsigned sofs{}, interrupts{}, depth{}, slept{}, used{};
+    unsigned sofs{}, interrupts{}, depth{}, slept{}, used{}, resets{};
     bool frozen{}; // no frames, and channels don't stop
     Gadget *gadget{};             // in the port
     std::vector<Gadget *> behind; // the hub in the port
     Translator translator;
     bool quiet{};                 // no word about periodic start-splits, which nobody acknowledges on the bus
     std::function<void()> handler;
+    std::function<void(uint32_t, uint32_t)> trace_write;
 
     Bus() {
         at(reg::id) = 0x4f54280a;
@@ -361,9 +362,11 @@ struct Bus {
         return at(offset);
     }
     void wr32(uint32_t offset, uint32_t value) {
+        if (trace_write) trace_write(offset, value);
         auto &r = at(offset);
         if (offset == reg::reset) {
             if (value & bit::core_reset) {
+                ++resets;
                 for (unsigned n = 0; n < 8; ++n) ch(n, reg::ch_control) = ch(n, reg::ch_events) = 0;
                 at(reg::events) &= bit::host_mode;
                 at(reg::port) = 0;
@@ -388,6 +391,7 @@ struct Bus {
         }
     }
     void write_port(uint32_t value) {
+        assert(!(value & bit::resume) || !(value & bit::suspended));
         auto &r = at(reg::port);
         const uint32_t clears = bit::connect_change | bit::enable_change | bit::overcurrent_change;
         const uint32_t before = r;
@@ -423,7 +427,9 @@ struct Bus {
         const uint32_t size = ch(n, reg::ch_size), bytes = size & 0x7ffff, packets = (size >> 19) & 1023;
         const uint32_t most = value & 2047, type = (value >> 18) & 3, multi = (value >> 20) & 3;
         assert(most && multi && packets && !(size >> 31));
-        if (value & bit::ch_in) assert(bytes == packets * most);
+        if (value & bit::ch_in)
+            assert(bytes == packets * most ||
+                   (!bytes && packets == 1 && type == 0 && (size >> 29) == 2 && !ch(n, reg::ch_split)));
         else assert(packets == (bytes ? (bytes + most - 1) / most : 1));
         if (type & 1) assert(packets <= multi);
         // USB 2.0, 5.9.2
@@ -1625,6 +1631,382 @@ void test_suspend() {
     assert(rig.host.take_change() && !rig.host.take_wake() && !rig.host.resume());
 }
 
+// One video transaction has completed without its interrupt. The next
+// still owns DMA past the 3 ms halt timeout. Preserve the first, discard
+// the second and hold its allocation until the controller releases it.
+void test_iso_late_halt() {
+    for (bool close : {false, true}) for (bool irq : {false, true}) {
+        Rig rig;
+        Gadget g{.speed = Speed::high};
+        rig.connect(g);
+        auto &ep = g.ep[0x81];
+        ep.packet = 1024;
+        ep.burst = 3;
+        ep.in = {pattern(3072, 1)};
+        auto &pipe = rig.open(0x81, Type::isochronous, 1024, 1, 3);
+        const auto where = pipe.where();
+        auto old = timed(16, 3072);
+        std::fill(old.data.begin(), old.data.end(), 0x5a);
+        assert(rig.host.submit(pipe, old, 0) == Result::done);
+        rig.work();
+        for (unsigned us = 0; us < 3000 && !rig.bus.used; ++us) rig.run(1);
+        assert(rig.bus.used == 1 && ep.when.empty());
+        rig.bus.handler = nullptr;
+        rig.bus.delay(125);
+        rig.work();
+        assert(rig.bus.used == 2 && ep.when.size() == 1);
+        unsigned channel = 0;
+        while (channel < 8 && !(rig.bus.ch(channel, reg::ch_control) & bit::ch_enable)) ++channel;
+        assert(channel < 8);
+        rig.bus.frozen = true;
+        rig.host.pause(pipe, true);
+        rig.host.suspend();
+        rig.work();
+        assert(old.actual == 2 && old.list[0].result == int(Result::done) && old.list[0].actual == 3072);
+        assert(old.list[1].result == int(Result::late) && !old.list[1].actual);
+        if (close) {
+            rig.host.close(pipe);
+        } else {
+            // Resume well past the original retry window with CHHLTD
+            // still outstanding and its interrupt masked.
+            rig.bus.time += 250000;
+            assert(rig.host.resume());
+            rig.host.pause(pipe, false);
+            rig.work();
+            assert(rig.alarm && rig.bus.used == 2);
+        }
+        assert(!rig.host.dma_idle(pipe));
+        const auto offset = rig.bus.ch(channel, reg::ch_dma) - Bus::address;
+        assert(offset <= rig.bus.memory.size() - 3072);
+        std::fill_n(rig.bus.memory.data() + offset, 3072, 0x71);
+        rig.bus.halt(channel, bit::ch_done | bit::ch_ack);
+        if (irq) rig.host.interrupt();
+        else if (!close) {
+            rig.run(2100);
+            assert(old.finished);
+        }
+        assert(rig.host.dma_idle(pipe));
+        rig.bus.frozen = false;
+        rig.bus.handler = [&] { rig.wake |= rig.host.interrupt(); };
+        if (close) {
+            assert(rig.host.resume());
+            assert(rig.host.open(pipe, where, {rig.bus.memory.data(), Bus::address}));
+        }
+        rig.work();
+        rig.run(2000);
+        assert(is(old, close ? Result::aborted : Result::done));
+        const auto first = pattern(3072, 1);
+        assert(std::equal(first.begin(), first.end(), old.data.begin()));
+        assert(std::all_of(old.data.begin() + 3072, old.data.end(), [](uint8_t b) { return b == 0x5a; }));
+        auto fresh = timed(8, 3072);
+        const auto data = pattern(3072, 2);
+        ep.in.assign(8, data);
+        assert(rig.host.submit(pipe, fresh, 0) == Result::done);
+        rig.work();
+        rig.finish(fresh, 10000);
+        assert(is(fresh, Result::done) && pipe.idle() && ep.in.empty());
+        for (const auto &t : fresh.list) {
+            assert(t.result == int(Result::done) && t.actual == 3072);
+            assert(std::equal(data.begin(), data.end(), fresh.data.begin() + t.offset));
+        }
+    }
+}
+
+// Aborting a write cannot release its storage to a new write. The
+// retry window can expire without hardware ever returning the channel.
+void test_dma_fence_reset() {
+    for (unsigned fault : {0u, 1u, 2u}) {
+        Rig rig;
+        Gadget g{.speed = Speed::high};
+        rig.connect(g);
+        auto &pipe = rig.open(1, Type::bulk, 512);
+        auto old = bulk(pattern(512, 11)), fresh = bulk(pattern(512, 37));
+        rig.submit(pipe, old);
+        rig.bus.frozen = true;
+        rig.host.abort(pipe, Result::aborted, [](const auto &) { return true; });
+        assert(is(old, Result::aborted) && !rig.host.dma_idle(pipe));
+        rig.submit(pipe, fresh);
+        rig.run(105000);
+        assert(!rig.alarm && rig.bus.used == 1 && !fresh.finished && !rig.host.dma_idle(pipe));
+        assert(std::equal(old.data.begin(), old.data.end(), rig.bus.memory.begin()));
+        rig.host.close(pipe);
+        assert(is(fresh, Result::aborted) && !rig.host.dma_idle(pipe));
+        if (fault == 1) rig.bus.at(reg::reset) = 0; // AHB never idle
+        if (fault == 2) rig.bus.trace_write = [&](uint32_t off, uint32_t v) {
+            if (off == reg::reset && (v & bit::flush_receive))
+                rig.bus.ch(0, reg::ch_control) = bit::ch_enable; // survived core reset
+        };
+        rig.bus.frozen = fault != 0;
+        assert(rig.host.reset(50) == !fault);
+        assert(rig.host.dma_idle(pipe) == !fault);
+    }
+}
+
+// Slots retain a 576-byte pitch. Indexing split scratch solely by
+// the new 320-byte packet size puts it in slot five (9*320 == 5*576).
+void test_split_adjust() {
+    Rig rig;
+    Gadget hub, g;
+    rig.connect_hub(hub, {&g});
+    auto &pipe = rig.open(g, 0x81, Type::isochronous, 576, 8);
+    auto next = pipe.where();
+    next.packet = g.ep[0x81].packet = 320;
+    rig.host.adjust(pipe, next);
+    auto audio = timed(16, 320);
+    const auto data = pattern(320, 41);
+    g.ep[0x81].in.assign(16, data);
+    assert(rig.host.submit(pipe, audio, 0) == Result::done);
+    rig.work();
+    rig.finish(audio);
+    for (const auto &t : audio.list) {
+        assert(t.actual == 320 && t.result == int(Result::done));
+        assert(std::equal(data.begin(), data.end(), audio.data.begin() + t.offset));
+    }
+}
+
+// A USB-only suspension can span a wrap of HFNUM while uptime advances.
+// The first post-resume slot can fall on or before the new frame origin.
+void test_iso_resume_time() {
+    struct Path { Speed speed; bool split; uint8_t ep; };
+    for (const auto [speed, split, ep] : {Path{Speed::high, false, 0x81}, Path{Speed::full, false, 0x81},
+                                         Path{Speed::full, true, 0x81}, Path{Speed::full, true, 1}}) {
+        for (unsigned extra : {0u, 1u, 5000u}) {
+            Rig rig;
+            rig.bus.count = 0;
+            Gadget hub, g{.speed = speed};
+            if (split) rig.connect_hub(hub, {&g});
+            else rig.connect(g);
+            // First periodic endpoint on the hub starts at byte zero.
+            auto &pipe = rig.open(g, ep, Type::isochronous, 192, speed == Speed::high ? 1 : 8);
+            auto old = timed(24, 192);
+            assert(rig.host.submit(pipe, old, rig.host.microframes() / 8 + 3) == Result::done);
+            rig.work();
+            rig.host.pause(pipe, true);
+            rig.host.suspend();
+            assert(!rig.bus.frames() && !rig.bus.used);
+            const unsigned unit = speed == Speed::full && !split ? 8 : 1;
+            rig.bus.time += (2048 * unit + 3 + extra) * 1000;
+            assert(rig.host.resume());
+            const uint64_t origin = (rig.host.microframes() & ~uint64_t{unit - 1}) -
+                                    (0x4000 + rig.bus.count) * unit;
+            assert(origin == old.start + 8 * extra);
+            rig.host.pause(pipe, false);
+            rig.work();
+            rig.run(2000);
+            assert(is(old, Result::done) && old.actual == old.length && !rig.bus.used);
+            for (const auto &t : old.list) assert(t.result == int(Result::late) && t.actual == 0);
+
+            auto next = timed(8, 192, 3);
+            if (ep & 0x80) g.ep[ep].in.assign(8, pattern(192, 9));
+            assert(rig.host.submit(pipe, next, 0) == Result::done);
+            rig.work();
+            rig.finish(next, 20000);
+            rig.run(1000);
+            assert(is(next, Result::done) && pipe.idle());
+            for (const auto &t : next.list) {
+                assert(t.result == int(Result::done) && t.actual == 192);
+                const auto sent = pattern(192, 9);
+                if (ep & 0x80) assert(std::equal(sent.begin(), sent.end(), next.data.begin() + t.offset));
+            }
+            if (!(ep & 0x80)) assert(g.ep[ep].out == next.data);
+        }
+    }
+}
+
+void test_delayed_suspend_irq() {
+    for (bool sof : {false, true}) {
+        Rig rig;
+        Gadget hub, camera{.speed = Speed::high};
+        rig.connect_hub(hub, {&camera});
+        rig.run(5); // consume the port-enable change
+        auto &device = sof ? camera : hub;
+        auto &pipe = rig.open(device, 0, Type::control, 64);
+        camera.control = [](const uint8_t *setup, Bytes &data) {
+            data = pattern(setup[6] | setup[7] << 8);
+            return true;
+        };
+        auto request = sof ? control(0x80, 6, 0x0301, Bytes(32)) : control(0x23, 3, 8, {});
+        request.setup[4] = 1;
+        rig.bus.handler = nullptr;
+        rig.submit(pipe, request);
+        // Hold off the filter across a frame boundary or the end of SETUP.
+        rig.bus.delay(sof ? 130 : 4);
+        auto pending = [&] { return rig.bus.rd32(reg::events) & rig.bus.at(reg::mask); };
+        assert(pending() == (sof ? bit::start_of_frame : bit::channel_event));
+        const auto start = rig.bus.time;
+        rig.host.suspend();
+        assert(!pending() && rig.bus.time - start < 3000);
+        assert(!(rig.bus.at(reg::mask) & bit::start_of_frame));
+        assert(rig.bus.at(reg::mask) & bit::woken);
+
+        rig.bus.remote_wake();
+        assert(rig.host.interrupt() && rig.host.waking());
+        rig.host.suspend(); // a repeated power callback must not lose the wake
+        assert(rig.host.take_wake() && !rig.host.take_wake());
+        rig.bus.handler = [&] { rig.wake |= rig.host.interrupt(); };
+        assert(rig.host.resume());
+        rig.work();
+        rig.finish(request);
+        assert(is(request, Result::done) && device.setups == 1 && device.statuses == 1);
+        assert(rig.host.reset(50) && rig.bus.resets == 1);
+    }
+}
+
+void test_late_channel_halt() {
+    for (unsigned late = 0; late < 3; ++late) {
+        Rig rig;
+        Gadget device{.speed = Speed::high};
+        rig.connect(device);
+        auto &pipe = rig.open(device, 0x81, Type::bulk, 512);
+        auto request = bulk(Bytes(512));
+        rig.submit(pipe, request);
+        rig.bus.frozen = true;
+        rig.host.abort(pipe, Result::aborted, [](const Request &) { return true; });
+        assert(is(request, Result::aborted));
+        rig.bus.frozen = false;
+        // 0 stays stuck until reset. 1 delivers the late halt by IRQ.
+        // 2 has halted in hardware with the interrupt still pending.
+        if (late == 2) rig.bus.handler = nullptr;
+        if (late) rig.bus.delay(1);
+        assert(rig.host.reset(50));
+        assert(rig.bus.resets == (late ? 1u : 2u));
+        assert(request.finished == 1);
+    }
+
+    // Repeated late halts with no interrupt delivery must not exhaust the
+    // channel pool before a reset. Leave the last one pending to exercise reset.
+    Rig rig;
+    Gadget device{.speed = Speed::high};
+    rig.connect(device);
+    rig.bus.handler = nullptr;
+    auto &pipe = rig.open(device, 0x81, Type::bulk, 512);
+    for (unsigned i = 0; i < 10; ++i) {
+        auto request = bulk(Bytes(512));
+        rig.submit(pipe, request);
+        assert(rig.bus.used == i + 1);
+        rig.bus.frozen = true;
+        rig.host.abort(pipe, Result::aborted, [](const Request &) { return true; });
+        assert(is(request, Result::aborted));
+        rig.bus.frozen = false;
+        rig.bus.delay(1);
+    }
+    assert(rig.host.reset(50) && rig.bus.resets == 1);
+}
+
+void test_hub_startup() {
+    auto device = control(0x80, 6, 0x100, Bytes(18));
+    Bytes d{18, 1, 0, 2, 9, 0, 1, 64, 0x86, 0x1a, 0x9e, 0x80, 0, 1, 0, 0, 0, 1};
+    assert(oneup_hub(device.setup, d.data(), 18));
+    assert(!oneup_hub(device.setup, nullptr, 0));
+    assert(!oneup_hub(device.setup, d.data(), 8));
+    for (unsigned i : {0, 1, 4, 8, 9, 10, 11}) {
+        d[i] ^= 1;
+        assert(!oneup_hub(device.setup, d.data(), 18));
+        d[i] ^= 1;
+    }
+    device.setup[3] = 2;
+    assert(!oneup_hub(device.setup, d.data(), 18));
+    Rig rig;
+    Gadget hub{.speed = Speed::high};
+    rig.connect(hub);
+    auto &ep = rig.open(hub, 0, Type::control, 64);
+    rig.host.pause(ep, true);
+    assert(!rig.host.prepare_hub(ep));
+    rig.host.pause(ep, false);
+    auto &extra = rig.open(hub, 0x81, Type::interrupt, 1, 16);
+    assert(!rig.host.prepare_hub(ep) && !rig.host.prepare_hub(extra));
+    rig.host.close(extra);
+    hub.control = [&](const uint8_t *setup, Bytes &data) {
+        if (setup[1] == 6) data = d;
+        return true;
+    };
+    device.setup[3] = 1;
+    rig.submit(ep, device);
+    rig.finish(device);
+    assert(is(device, Result::done) && oneup_hub(device.setup, device.data.data(), unsigned(device.actual)));
+    uint64_t suspended = 0, resumed = 0, recovered = 0;
+    rig.bus.trace_write = [&](uint32_t off, uint32_t value) {
+        if (off != reg::port) return;
+        assert((value & bit::power) && !(value & (bit::port_reset | bit::enabled)));
+        if (value & bit::suspended) suspended = rig.bus.time;
+        else if (value & bit::resume) resumed = rig.bus.time;
+        else recovered = rig.bus.time;
+    };
+    const uint64_t before = rig.host.microframes();
+    assert(rig.host.prepare_hub(ep));
+    assert(suspended && resumed == suspended + 100000 && recovered == resumed + 20000);
+    assert(rig.bus.time == recovered + 10000 && hub.address == 5 && rig.bus.resets == 1);
+    assert(rig.host.port().enabled && !rig.host.port().suspended && rig.host.microframes() > before);
+    auto config = control(0, 9, 1, {});
+    rig.submit(ep, config);
+    assert(!rig.host.prepare_hub(ep));
+    rig.finish(config);
+    assert(is(config, Result::done) && hub.setups == 2 && hub.statuses == 2);
+    rig.bus.trace_write = {};
+    rig.host.close(ep);
+    hub.address = 0;
+    auto &zero = rig.open(hub, 0, Type::control, 64);
+    assert(!rig.host.prepare_hub(zero));
+}
+
+void test_hub_wake() {
+    enum Mode { normal, remote, no_irq, still_paused };
+    for (Mode mode : {normal, remote, no_irq, still_paused}) {
+        Rig rig;
+        Gadget hub, camera{.speed = Speed::high};
+        rig.connect_hub(hub, {&camera});
+        camera.port = 4;
+        auto &hub_pipe = rig.open(hub, 0, Type::control, 64);
+        auto &camera_pipe = rig.open(camera, 0, Type::control, 64);
+        camera.control = [](const uint8_t *setup, Bytes &data) {
+            data = pattern(setup[6] | setup[7] << 8);
+            return true;
+        };
+        rig.host.pause(hub_pipe, true);
+        rig.host.pause(camera_pipe, true);
+        rig.host.suspend();
+        if (mode == remote) {
+            rig.bus.remote_wake();
+            rig.run(100);
+            assert(rig.host.take_wake() && !(rig.bus.at(reg::port) & bit::suspended));
+        }
+        assert(rig.host.port().suspended);
+        if (mode == no_irq) rig.bus.handler = nullptr;
+
+        // A string descriptor and seven synchronous SET_FEATURE(PORT_POWER)
+        // calls can arrive before macOS has resumed individual pipes.
+        auto descriptor = control(0x80, 6, 0x0301, Bytes(32));
+        Request ports[7];
+        const auto start = rig.bus.time;
+        assert(rig.host.submit(camera_pipe, descriptor));
+        for (unsigned i = 0; i < 7; ++i) {
+            ports[i] = control(0x23, 3, 8, {});
+            ports[i].setup[4] = uint8_t(i + 1);
+            ports[i].timeout = 500;
+            assert(rig.host.submit(hub_pipe, ports[i]));
+        }
+        rig.work();
+        assert(rig.client.order.empty() && rig.alarm);
+        if (mode != still_paused) {
+            assert(rig.host.resume());
+            rig.work();
+            assert(!rig.host.port().suspended);
+        }
+        const auto budget = mode == still_paused ? 5100000u : 250000u;
+        while (rig.client.order.size() < 8 && rig.bus.time - start < budget) {
+            rig.bus.delay(1);
+            const bool timer = rig.alarm && rig.bus.time >= rig.alarm;
+            if (timer) rig.host.interrupt(); // timer_action also checks pending hardware events
+            if (rig.wake || timer) rig.work();
+        }
+        const auto result = mode == still_paused ? Result::timeout : Result::done;
+        for (const auto &port : ports) assert(is(port, result));
+        assert(is(descriptor, result) && camera_pipe.idle() && hub_pipe.idle() && !rig.alarm);
+        if (mode == still_paused) assert(rig.bus.time - start >= 5000000);
+        else assert(descriptor.data == pattern(32) && hub.statuses == 7);
+    }
+}
+
 void test_time() {
     for (auto speed : {Speed::full, Speed::high}) {
         Rig rig;
@@ -1701,6 +2083,444 @@ void test_oneup_pad() {
     assert(!out[1]);
 }
 
+void test_camera_control_registers() {
+    // A high-speed device on port 4 of a high-speed hub uses no splits.
+    // Exercise both directions on the same host channel, then a missed
+    // status handshake without replaying the data or setup stages.
+    Rig rig;
+    Gadget hub, camera{.speed = Speed::high};
+    rig.connect_hub(hub, {&camera});
+    camera.port = 4;
+    camera.address = 0;
+    camera.control = [](const uint8_t *setup, Bytes &data) {
+        data = pattern(setup[6] | setup[7] << 8);
+        return true;
+    };
+    struct Write { uint32_t offset, value; };
+    std::vector<Write> writes;
+    rig.bus.trace_write = [&](uint32_t offset, uint32_t value) {
+        if (offset >= 0x500 && offset < 0x600 && (offset & 31) != reg::ch_mask && (offset & 31) != reg::ch_events)
+            writes.push_back({offset, value});
+    };
+    unsigned cursor = 0;
+    auto packet = [&](uint32_t flags, uint32_t size) {
+        assert(cursor + 5 <= writes.size());
+        const auto *w = &writes[cursor];
+        const auto base = w[0].offset;
+        const uint32_t endpoint = uint32_t(camera.address) << 22 | flags;
+        assert(!(base & 31) && w[0].value == endpoint);
+        assert(w[1].offset == base + reg::ch_split && !w[1].value);
+        assert(w[2].offset == base + reg::ch_size && w[2].value == size);
+        assert(w[3].offset == base + reg::ch_dma && !(w[3].value & 3));
+        assert(w[4].offset == base && w[4].value == (endpoint | bit::ch_enable | (1u << 20)));
+        cursor += 5;
+    };
+    auto &zero = rig.open(camera, 0, Type::control, 64);
+    auto address = control(0, 5, 21, {});
+    rig.submit(zero, address);
+    rig.finish(address);
+    assert(is(address, Result::done));
+    packet(8, 0x60080008);                  // SETUP, 8 bytes
+    packet(bit::ch_in | 64, 0x40080000);    // DATA1 IN, status ZLP
+    rig.host.close(zero);
+    camera.address = 21;
+    auto &ep = rig.open(camera, 0, Type::control, 64);
+    auto device = control(0x80, 6, 0x100, Bytes(18));
+    camera.ep[0].script = {Answer::ack, Answer::silence, Answer::ack};
+    rig.submit(ep, device);
+    rig.finish(device);
+    assert(is(device, Result::done) && device.data == pattern(18));
+    assert((ep.fault() & 0xffff) == 0x2082); // status, halted, transaction error
+    packet(8, 0x60080008);
+    packet(bit::ch_in | 64, 0x40080040);    // DATA1 IN, one 64-byte slot
+    packet(64, 0x40080000);                 // DATA1 OUT, status ZLP
+    packet(64, 0x40080000);                 // status retry
+    for (unsigned length : {2u, 9u, 127u}) {
+        auto desc = control(0x80, 6, length == 2 ? 0x303 : 0x200, Bytes(length));
+        rig.submit(ep, desc);
+        rig.finish(desc);
+        assert(is(desc, Result::done) && desc.data == pattern(length) && !ep.fault());
+        packet(8, 0x60080008);
+        packet(bit::ch_in | 64, length > 64 ? 0x40100080 : 0x40080040);
+        packet(64, 0x40080000);
+    }
+    assert(cursor == writes.size());
+}
+
+void test_camera_nak() {
+    // At most one extra packet is in flight after requesting a halt.
+    // A continuous IN retry train must yield before the end of a microframe.
+    for (unsigned lag : {0u, 8u, 30u}) {
+        Rig rig;
+        Gadget hub, camera{.speed = Speed::high};
+        rig.connect_hub(hub, {&camera});
+        rig.bus.lag = lag;
+        auto &pipe = rig.open(camera, 0, Type::control, 64);
+        camera.control = [](const uint8_t *setup, Bytes &data) {
+            data = pattern(setup[6] | setup[7] << 8);
+            return true;
+        };
+        auto &reply = camera.ep[0x80];
+        unsigned stops = 0;
+        rig.bus.trace_write = [&](uint32_t off, uint32_t value) {
+            if (off < 0x500 || off >= 0x600 || (off & 31) != reg::ch_control || !(value & bit::ch_disable)) return;
+            const auto mask = rig.bus.at(off + reg::ch_mask);
+            assert((value & bit::ch_in) && (value & bit::ch_enable));
+            assert(mask == (bit::ch_halted | bit::ch_bus_error));
+            ++stops;
+        };
+        auto device = control(0x80, 6, 0x100, Bytes(18));
+        reply.script.assign(180, Answer::nak);
+        rig.submit(pipe, device);
+        rig.finish(device);
+        assert(stops && reply.when.size() == 181 && !pipe.fault());
+        assert(is(device, Result::done) && device.data == pattern(18));
+        assert(camera.setups == 1 && camera.statuses == 1);
+        unsigned consecutive = 0, previous = ~0u;
+        for (auto frame : reply.when) {
+            if (frame != previous) consecutive = 0;
+            previous = frame;
+            assert(++consecutive <= lag + 2);
+        }
+        // Partial transfers keep the completed packets, DMA offset and PID.
+        auto config = control(0x80, 6, 0x200, Bytes(149));
+        reply.script.assign(75, Answer::nak);
+        reply.script.insert(reply.script.begin(), Answer::ack);
+        rig.submit(pipe, config);
+        rig.finish(config);
+        assert(is(config, Result::done) && config.data == pattern(149));
+        assert(camera.setups == 2 && camera.statuses == 2 && !pipe.fault());
+        // A final packet may already have completed as CHDIS takes effect.
+        auto ready = control(0x80, 6, 0x300, Bytes(2));
+        reply.script = {Answer::nak, Answer::ack};
+        rig.submit(pipe, ready);
+        rig.finish(ready);
+        assert(is(ready, Result::done) && ready.data == pattern(2));
+        assert(camera.setups == 3 && camera.statuses == 3 && !pipe.fault());
+        // The hardware also latches NAK with XACTERR if the last try failed.
+        auto retry = control(0x80, 6, 0x100, Bytes(18));
+        reply.script = {Answer::nak, Answer::silence, Answer::ack};
+        rig.submit(pipe, retry);
+        rig.finish(retry);
+        assert(is(retry, Result::done) && retry.data == pattern(18));
+        assert(camera.setups == 4 && camera.statuses == 4 && (pipe.fault() & 0xffff) == 0x1092);
+    }
+}
+
+void test_camera_enumeration() {
+    Rig rig;
+    Gadget hub, camera{.speed = Speed::high};
+    rig.connect_hub(hub, {&camera});
+    assert((rig.bus.rd32(reg::frame_interval) & 0xffff) == 7499);
+    auto &pipe = rig.open(camera, 0, Type::control, 64);
+    ControlMemory pool{};
+    const auto t = pipe.where();
+    assert(t.memory_bytes() == ControlMemory::stride);
+    assert(!pool.take(rig.target(camera, 0x81, Type::interrupt, 8, 1)));
+    for (unsigned i = 1; i <= ControlMemory::count; ++i) assert(pool.take(t) == i);
+    assert(!pool.take(t));
+    pool.release(4);
+    assert(pool.take(t) == 4 && !pool.take(t));
+    camera.control = [](const uint8_t *setup, Bytes &data) {
+        data = pattern(setup[6] | setup[7] << 8);
+        return true;
+    };
+    auto &reply = camera.ep[0x80];
+    reply.script = {Answer::silence, Answer::silence};
+    const auto before = rig.bus.time;
+    auto device = control(0x80, 6, 0x100, Bytes(18));
+    rig.submit(pipe, device);
+    rig.finish(device);
+    assert(is(device, Result::done) && device.data == pattern(18));
+    assert(rig.bus.time - before >= 2000 && reply.when.size() == 3);
+    assert(reply.when[0] < reply.when[1] && reply.when[1] < reply.when[2]);
+    // An unresponsive EP0 must release the synchronous hub-port waiter
+    // even if the request has no timeout and no interrupts ever arrive.
+    auto absent = control(0, 5, 6, {});
+    absent.timeout = 0;
+    rig.bus.frozen = true;
+    const auto start = rig.bus.time;
+    rig.submit(pipe, absent);
+    rig.finish(absent, 5100000);
+    assert(is(absent, Result::timeout) && pipe.idle() && rig.bus.time - start >= 5000000);
+    rig.bus.frozen = false;
+    auto cfg = control(0x80, 6, 0x200, Bytes(9));
+    rig.submit(pipe, cfg);
+    rig.finish(cfg);
+    assert(is(cfg, Result::done) && cfg.data == pattern(9));
+    // Suspending pipes must not indefinitely extend the address lock.
+    for (bool resume : {true, false}) {
+        rig.bus.frozen = true;
+        auto address = control(0, 5, 6, {});
+        address.timeout = 20;
+        const auto began = rig.bus.time;
+        rig.submit(pipe, address);
+        rig.run(10000);
+        rig.host.pause(pipe, true);
+        rig.work();
+        rig.run(2000);
+        if (resume) rig.host.pause(pipe, false);
+        rig.work();
+        rig.finish(address, 10000);
+        assert(is(address, Result::timeout) && rig.bus.time - began < 22000);
+        if (!resume) rig.host.pause(pipe, false);
+        rig.bus.frozen = false;
+    }
+}
+
+void test_camera_alternate() {
+    for (bool reduce : {true, false}) {
+        Rig rig;
+        Gadget camera{.speed = Speed::high};
+        rig.connect(camera);
+        auto &pipe = rig.open(0x81, Type::isochronous, reduce ? 512 : 1024, 1, reduce ? 3 : 1);
+        auto next = pipe.where();
+        auto &ep = camera.ep[0x81];
+        next.packet = reduce ? 1024 : 512;
+        next.burst = reduce ? 1 : 2;
+        ep.packet = next.packet;
+        ep.burst = next.burst;
+        assert(next.memory_bytes() <= pipe.where().memory_bytes());
+        rig.host.adjust(pipe, next);
+        assert(pipe.where().capacity() == 1024 && pipe.where().burst == next.burst);
+        auto rx = timed(8, 1024);
+        ep.in.assign(8, pattern(1024));
+        assert(rig.host.submit(pipe, rx, 0) == Result::done);
+        rig.work();
+        rig.finish(rx);
+        assert(is(rx, Result::done));
+        for (const auto &part : rx.list) assert(part.result == int(Result::done) && part.actual == 1024);
+    }
+}
+
+// SET_INTERFACE closes the streaming pipe. Reuse its DMA reservation for
+// the next quality while the same camera's stereo mic and call audio run.
+void test_camera_reopen(unsigned interval) {
+    using Pool = IsochronousMemory;
+    Rig rig;
+    rig.bus.lag = 30;
+    Gadget hub, codec, camera{.speed = Speed::high};
+    rig.connect_hub(hub, {&codec, &camera});
+    camera.port = 4;
+    auto &ep = camera.ep[0x81];
+    ep.packet = 1024;
+    Pool pool{};
+    const Memory page{rig.bus.memory.data(), Bus::address};
+    std::fill_n(page.bytes, Pool::bytes + 64, 0xa5);
+    rig.memory = Pool::bytes + 64;
+    auto &control_pipe = rig.open(camera, 0, Type::control, 64);
+    auto select = [&](unsigned alternate) {
+        auto change = control(1, 11, uint16_t(alternate), {});
+        change.setup[4] = 1; // video streaming interface
+        rig.submit(control_pipe, change);
+        rig.finish(change);
+        assert(is(change, Result::done));
+    };
+    // At 48 kHz, stereo S16 has six frames per microframe. Vary the
+    // packet length by one stereo frame on either side of nominal.
+    constexpr unsigned duration = 192;
+    const unsigned nominal = 24 * interval;
+    const auto voice = [](unsigned n, unsigned i) { return pattern(n - 4 + 4 * (i % 3), i); };
+    auto &mic = rig.open(camera, 0x83, Type::isochronous, nominal + 4, interval);
+    auto &out = rig.open(codec, 1, Type::isochronous, 192, 8);
+    auto speech = timed(8 * duration / interval, nominal + 4), sound = timed(duration, 192, 7);
+    auto &source = camera.ep[0x83];
+    for (unsigned i = 0; i < speech.length; ++i) source.in.push_back(voice(nominal, i));
+    assert(rig.host.submit(mic, speech, 0) == Result::done);
+    assert(rig.host.submit(out, sound, 0) == Result::done);
+    rig.work();
+    rig.run(5000);
+    for (unsigned burst : {3u, 1u, 2u, 3u}) {
+        select(burst);
+        auto where = rig.target(camera, 0x81, Type::isochronous, ep.packet, 1);
+        ep.burst = where.burst = uint8_t(burst);
+        const auto slot = pool.take(where);
+        assert(slot == Pool::count);
+        const auto dma = Pool::slice(page, slot);
+        std::fill_n(dma.bytes, Pool::widest.memory_bytes(), 0xa5);
+        Core::Pipe pipe{};
+        assert(rig.host.open(pipe, where, dma));
+        const auto cap = where.capacity();
+        auto rx = timed(264, cap), queued = timed(264, cap);
+        std::fill(rx.data.begin(), rx.data.end(), 0x5a);
+        ep.when.clear();
+        for (unsigned i = 0; i < rx.length; ++i)
+            ep.in.push_back(pattern(i % 5 ? cap : i, i + burst));
+        assert(rig.host.submit(pipe, rx, 0) == Result::done);
+        assert(rig.host.submit(pipe, queued, 0) == Result::done);
+        rig.work();
+        rig.finish(rx);
+        assert(is(rx, Result::done) && rx.actual == rx.length);
+        assert(ep.in.empty() && ep.when.size() == rx.length);
+        for (unsigned i = 0; i < rx.length; ++i) {
+            const auto &t = rx.list[i];
+            const auto sent = pattern(i % 5 ? cap : i, i + burst);
+            assert(t.result == int(Result::done) && t.actual == sent.size());
+            assert(ep.when[i] == ep.when[0] + i);
+            const auto at = rx.data.begin() + t.offset;
+            assert(std::equal(sent.begin(), sent.end(), at));
+            assert(std::all_of(at + t.actual, at + cap, [](uint8_t b) { return b == 0x5a; }));
+        }
+        rig.run(1500);
+        rig.host.close(pipe);
+        select(0);
+        assert(!speech.finished && !sound.finished);
+        assert(is(queued, Result::aborted) && queued.actual < queued.length);
+        assert(std::all_of(page.bytes, dma.bytes, [](uint8_t b) { return b == 0xa5; }));
+        const auto end = page.bytes + Pool::bytes + 64;
+        assert(std::all_of(dma.bytes + where.memory_bytes(), end, [](uint8_t b) { return b == 0xa5; }));
+        pool.release(slot);
+        assert(!pool.used);
+    }
+    rig.finish(speech);
+    rig.finish(sound);
+    assert(is(speech, Result::done) && is(sound, Result::done) && codec.ep[1].out == sound.data);
+    assert(source.in.empty() && source.when.size() == speech.length);
+    for (unsigned i = 0; i < speech.length; ++i) {
+        const auto &t = speech.list[i];
+        const auto sent = voice(nominal, i);
+        assert(t.result == int(Result::done) && t.actual == sent.size());
+        assert(source.when[i] == source.when[0] + i * interval);
+        assert(std::equal(sent.begin(), sent.end(), speech.data.begin() + t.offset));
+    }
+}
+
+void test_isochronous_reservation() {
+    using Pool = IsochronousMemory;
+    static_assert(cm5_host(0xc04181) && cm5_host(0xc041a1)); // 4 GiB models still need hub startup and suspend
+    static_assert(!cm5_host(0xe04171) && !cm5_host(0xe04191) && !cm5_host(0x604181) && !cm5_host(0xe03181));
+    static_assert(Pool::needed(0xe04181) && Pool::needed(0xd041a1)); // 16 GiB CM5, 8 GiB CM5 Lite
+    static_assert(!Pool::needed(0xc04181) && !Pool::needed(0xe04171)); // 4 GiB CM5, 16 GiB Pi 5
+    static_assert(!Pool::needed(0x604181) && !Pool::needed(0xe03181)); // old format or other processor
+    static_assert(Pool::bytes == 160 * 1024 && Pool::count == 5);
+    Pool pool{};
+    auto video = Pool::widest, small = video;
+    small.packet = 12;
+    small.burst = 1;
+    assert(!pool.take(Target{}));
+    auto invalid = video;
+    invalid.in = false;
+    assert(!pool.take(invalid)); // keep the large slot for input
+    invalid = video;
+    invalid.burst = 4;
+    assert(!pool.take(invalid));
+    invalid = video;
+    invalid.type = Type::interrupt;
+    assert(!pool.take(invalid));
+    for (unsigned i = 1; i < Pool::count; ++i) assert(pool.take(small) == i);
+    assert(!pool.take(small) && pool.take(video) == Pool::count && !pool.take(video));
+    pool.release(0);
+    pool.release(Pool::count + 1);
+    assert(!pool.take(video) && !pool.take(small));
+    pool.release(2);
+    assert(!pool.take(video) && pool.take(small) == 2);
+    pool.release(Pool::count);
+    assert(!pool.take(small) && pool.take(video) == Pool::count);
+
+    // A full-speed hub's IN endpoint can need more than a page as well.
+    pool.release(Pool::count);
+    Rig rig;
+    Gadget hub, camera;
+    rig.connect(hub);
+    camera.hub = hub.address;
+    camera.port = 4;
+    camera.address = 21;
+    rig.bus.behind.push_back(&camera);
+    auto &ep = camera.ep[0x81];
+    ep.packet = 512;
+    const auto fs = rig.target(camera, 0x81, Type::isochronous, ep.packet, 8);
+    assert(fs.memory_bytes() == 5120);
+    const auto slot = pool.take(fs);
+    assert(slot == Pool::count);
+    Core::Pipe pipe{};
+    const auto buffer = Pool::slice({rig.bus.memory.data(), Bus::address}, slot);
+    assert(rig.host.open(pipe, fs, buffer));
+    auto frames = timed(16, 512);
+    ep.in.assign(16, pattern(512));
+    assert(rig.host.submit(pipe, frames, 0) == Result::done);
+    rig.work();
+    rig.finish(frames);
+    assert(is(frames, Result::done));
+    for (auto &t : frames.list) assert(t.result == int(Result::done) && t.actual == 512);
+    rig.host.close(pipe);
+    pool.release(slot);
+}
+
+void test_oneup_streams(unsigned interval) {
+    using Pool = IsochronousMemory;
+    for (unsigned burst : {1u, 2u, 3u}) {
+        Rig rig;
+        rig.bus.lag = 25;
+        Gadget hub, codec, camera{.speed = Speed::high}, pad{.speed = Speed::low}, keys{.speed = Speed::low};
+        rig.connect_hub(hub, {&codec, &camera, &pad, &keys});
+        camera.port = 4;
+        pad.port = 6;
+        keys.port = 7;
+        Pool pool{};
+        Memory page{rig.bus.memory.data(), Bus::address};
+        rig.memory = Pool::bytes + 64;
+        std::fill_n(page.bytes, rig.memory, 0xa5);
+
+        Core::Pipe pipes[4]{};
+        unsigned slots[4]{};
+        auto open = [&](unsigned i, Gadget &g, uint8_t ep, unsigned packet, uint32_t interval, unsigned mult) {
+            auto t = rig.target(g, ep, Type::isochronous, packet, interval);
+            g.ep[ep].packet = packet;
+            g.ep[ep].burst = t.burst = uint8_t(mult);
+            slots[i] = pool.take(t);
+            assert(slots[i] == (i == 3 ? Pool::count : i + 1));
+            const auto part = Pool::slice(page, slots[i]);
+            assert(part.address - page.address == part.bytes - page.bytes);
+            assert(rig.host.open(pipes[i], t, part));
+        };
+        open(0, codec, 1, 192, 8, 1);
+        open(1, codec, 0x82, 96, 8, 1);
+        // 48 kHz stereo, signed 16-bit. Exercise both USB Audio service intervals.
+        const unsigned mic_packet = 24 * interval;
+        open(2, camera, 0x83, mic_packet, interval, 1);
+        open(3, camera, 0x81, 1024, 1, burst);
+
+        auto audio = timed(32, 192, 1), line = timed(32, 96);
+        auto mic = timed(256 / interval, mic_packet), video = timed(256, 1024 * burst);
+        codec.ep[0x82].in.assign(32, pattern(96, 2));
+        camera.ep[0x83].in.assign(256 / interval, pattern(mic_packet, 3));
+        camera.ep[0x81].in.assign(256, pattern(1024 * burst, 4));
+        Request *requests[] = {&audio, &line, &mic, &video};
+        for (unsigned i = 0; i < 4; ++i) assert(rig.host.submit(pipes[i], *requests[i], 0) == Result::done);
+        rig.work();
+        Request hid[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            Gadget &g = i < 2 ? pad : keys;
+            const uint8_t ep = 0x81 + (i & 1);
+            auto &p = rig.open(g, ep, Type::interrupt, 8, 80);
+            hid[i] = bulk(Bytes(8));
+            rig.submit(p, hid[i]);
+            g.ep[ep].in = {pattern(8, i)};
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            auto &r = *requests[i];
+            rig.finish(r);
+            assert(is(r, Result::done));
+            for (const auto &t : r.list) {
+                assert(t.result == int(Result::done) && t.actual == t.length);
+                if (i) {
+                    const auto expected = pattern(t.length, i + 1);
+                    assert(std::equal(expected.begin(), expected.end(), r.data.begin() + t.offset));
+                }
+            }
+            const auto start = Pool::slice(page, slots[i]).bytes + pipes[i].where().memory_bytes();
+            const auto end = page.bytes + (i == 3 ? Pool::bytes + 64 : (i + 1) * Pool::stride);
+            assert(start <= end);
+            assert(std::all_of(start, end, [](uint8_t b) { return b == 0xa5; }));
+            rig.host.close(pipes[i]);
+            pool.release(slots[i]);
+            rig.finish(hid[i]);
+            assert(is(hid[i], Result::done) && hid[i].data == pattern(8, i));
+        }
+        assert(!pool.used && !rig.bus.translator.aborted && codec.ep[1].out == audio.data);
+    }
+}
+
 void test_oneup_hub() {
     Rig rig;
     Gadget hub, audio, kb{.speed = Speed::low}, pad{.speed = Speed::low};
@@ -1765,6 +2585,16 @@ void test_hardware() {
 } // namespace
 
 int main() {
+    StreamCounts counts{};
+    for (unsigned i = 0; i < 3000; ++i) counts.add(Result::done, 192, false);
+    counts.add(Result::late, 0, false, 8);
+    counts.add(Result::late, 0, false);
+    counts.add(Result::done, 188, true);
+    counts.add(Result::bus_error, 0, false);
+    counts.add(Result::no_response, 0, false);
+    counts.add(Result::aborted, 0, false);
+    assert(counts.completed == 3000 && counts.bytes == 576000 && counts.missed == 9 &&
+           counts.failed == 3 && counts.cancelled == 1);
     test_hardware();
     test_control();
     test_bulk();
@@ -1773,6 +2603,7 @@ int main() {
     test_toggle();
     test_interrupt();
     test_refusal();
+    test_camera_nak();
     test_timeout();
     test_abort();
     test_unplug();
@@ -1780,6 +2611,14 @@ int main() {
     test_split();
     test_split_interrupt();
     test_oneup_hub();
+    test_camera_enumeration();
+    test_camera_control_registers();
+    test_camera_alternate();
+    test_camera_reopen(1);
+    test_camera_reopen(8);
+    test_isochronous_reservation();
+    test_oneup_streams(1);
+    test_oneup_streams(8);
     test_oneup_pad();
     test_plan();
     test_slow_hub();
@@ -1788,6 +2627,14 @@ int main() {
     test_isochronous_trouble();
     test_split_isochronous();
     test_suspend();
+    test_iso_late_halt();
+    test_dma_fence_reset();
+    test_split_adjust();
+    test_iso_resume_time();
+    test_delayed_suspend_irq();
+    test_late_channel_halt();
+    test_hub_wake();
+    test_hub_startup();
     test_time();
     std::puts("USB host controller: ok");
 }

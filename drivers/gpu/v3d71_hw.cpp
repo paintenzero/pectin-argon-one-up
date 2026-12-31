@@ -6,6 +6,7 @@
 #include "conversion.hpp"
 #include "address_index.hpp"
 #include "buffer_use.hpp"
+#include "buffer_clear.hpp"
 #include "recovery.hpp"
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
@@ -689,7 +690,7 @@ int alloc_bo_slot_locked() noexcept {
     return -1;
 }
 
-/* Zeroed, wired memory for a BO. Needs no lock: clearing a large one takes a good part of a second. */
+/* Allocate and clear wired memory before publishing a BO. Needs no lock. */
 IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexcept {
     if (req_size == 0u || req_size > kMaxBoBytes) return nullptr;
     const size_t size = (req_size + kHostPageSize - 1u) & ~(kHostPageSize - 1u);
@@ -707,7 +708,7 @@ IOBufferMemoryDescriptor *alloc_bo_memory(size_t req_size, void **out_kv) noexce
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(mem));
         return nullptr;
     }
-    mem_zero(kv, size);
+    clear_new_buffer(kv, size);
     cpu_cache_clean_inv(kv, size);
     *out_kv = kv;
     return mem;

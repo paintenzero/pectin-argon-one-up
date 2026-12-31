@@ -716,6 +716,43 @@ static void observations() {
     counters.arm();         // a mode transition invalidates outstanding work
     counters.settle(true);
     assert(counters.armed == 4 && counters.confirmed == 2 && counters.uncertain == 2);
+    ++counters.film_armed;
+    counters.film_list(0, true);
+    assert(counters.wait_for_film(true, false));
+    assert(counters.wait_for_film(true, false));
+    counters.observe_film(1);                    // desktop
+    counters.observe_film(~0u);                  // disabled
+    assert(!counters.film_confirmed);
+    counters.observe_film(0);
+    counters.observe_film(0);                    // same frame polled twice
+    assert(!counters.wait_for_film(true, true));
+    counters.film_list(1, true);                 // pointer moved
+    counters.observe_film(1);
+    assert(counters.film_confirmed == 1);
+    ++counters.film_armed;
+    counters.film_list(2, true);
+    assert(!counters.wait_for_film(false, true));   // client changed
+    ++counters.film_armed;
+    counters.film_list(0, true);                 // new submission before #2 was polled
+    counters.observe_film(2);                    // #2 actually latched, even with no poll
+    counters.observe_film(0);
+    counters.observe_film(1);                    // prior picture cannot count again
+    assert(counters.film_confirmed == 3);
+    ++counters.film_armed;
+    counters.film_list(1, true);
+    ++counters.film_armed;
+    counters.film_list(2, true);
+    counters.observe_film(2);                    // #4 never became visible
+    counters.observe_film(1);                    // stale list
+    ++counters.film_armed;
+    counters.film_list(0, true);
+    counters.clear_film_lists();
+    counters.observe_film(0);
+    counters.film_list(0, false);
+    counters.observe_film(0);
+    assert(!counters.wait_for_film(false, false));  // display disabled
+    assert(counters.film_armed == 6 && counters.film_confirmed == 4);
+    assert(counters.armed == 4 && counters.confirmed == 2 && counters.uncertain == 2);
 }
 
 // A stand-in for XNU's console: what it believes about the screen.

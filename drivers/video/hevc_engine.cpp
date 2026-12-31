@@ -221,14 +221,12 @@ bool usable() noexcept {
         on!=0u;
 }
 bool suitable() noexcept {
-    mbox::Telemetry t;
-    mbox::query_telemetry(t);
-    return is_bcm2712_board(t.board_rev);
+    return is_bcm2712_board(mbox::cached_board_rev());
 }
 bool healthy() noexcept {
-    mbox::Telemetry t;
-    mbox::query_telemetry(t);
-    return is_bcm2712_board(t.board_rev) && t.temp_millic && t.temp_millic<75000u;
+    if (!suitable()) return false;
+    const auto temp=mbox::firmware_temperature_millic();
+    return temp && temp<75000u;
 }
 bool start() noexcept {
     if (!usable()) return false;

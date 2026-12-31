@@ -9,18 +9,24 @@
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
-enum { NUMBER = 1, BLOB, SLOW, NESTED, ASK, THREADS = 4, EACH = 40000 };
+enum { NUMBER = 1, BLOB, SLOW, NESTED, ASK, GATE, THREADS = 4, EACH = 40000 };
 
 static uint64_t ran, sum;             /* only the stream's thread writes these */
 static uint32_t last[THREADS + 1];
 static int state;                     /* under the state lock */
 static uint32_t asked, next_kind;
 static bool answer;
+static unsigned opened, blocked, waiting, finished;
 
 static bool
 run(const struct mf_stream_op *op)
 {
    CHECK(mf_stream_here());
+   if (op->kind == GATE) {
+      const unsigned gate = (unsigned)(uintptr_t)op->object;
+      __atomic_store_n(&blocked, gate, __ATOMIC_RELEASE);
+      return __atomic_load_n(&opened, __ATOMIC_ACQUIRE) >= gate;
+   }
    if (op->kind == ASK) {
       /* done as soon as it is told, something follows, or someone waits */
       const struct mf_stream_op *next = mf_stream_next(op);
@@ -85,6 +91,57 @@ look(void *arg)
    mf_stream_lock();
    mf_stream_unlock();
    return NULL;
+}
+
+struct waiter { uint64_t position; unsigned bit; };
+
+static void *
+wait_for_gate(void *arg)
+{
+   const struct waiter *w = arg;
+   __atomic_fetch_add(&waiting, 1, __ATOMIC_RELEASE);
+   mf_stream_wait(w->position);
+   __atomic_fetch_or(&finished, w->bit, __ATOMIC_RELEASE);
+   return NULL;
+}
+
+static void
+wait_value(unsigned *word, unsigned value)
+{
+   for (int i = 0; i < 5000 && __atomic_load_n(word, __ATOMIC_ACQUIRE) != value; ++i)
+      usleep(1000);
+   CHECK(__atomic_load_n(word, __ATOMIC_ACQUIRE) == value);
+}
+
+/* A waiter for a later position goes to sleep first. The others must
+ * return when their own gate opens, including two at the same position
+ * and one waiting for space that ends in the middle of an operation. */
+static void
+ordered_wakes(void)
+{
+   struct waiter w[4];
+   pthread_t t[4];
+   for (unsigned i = 0; i < 3; ++i) {
+      CHECK(mf_stream_begin(GATE, (void *)(uintptr_t)(i + 1), 32));
+      mf_stream_end(true);
+      w[i] = (struct waiter){ mf_stream_position(), 1u << i };
+   }
+   w[0].position--;
+   w[3] = (struct waiter){ w[1].position, 8 };
+   wait_value(&blocked, 1);
+   for (int i = 3; i >= 0; --i) {
+      CHECK(!pthread_create(&t[i], NULL, wait_for_gate, &w[i]));
+      wait_value(&waiting, 4 - i);
+      usleep(1000);
+   }
+   CHECK(!__atomic_load_n(&finished, __ATOMIC_ACQUIRE));
+   const unsigned expect[] = { 1, 11, 15 };
+   for (unsigned i = 0; i < 3; ++i) {
+      __atomic_store_n(&opened, i + 1, __ATOMIC_RELEASE);
+      wait_value(&finished, expect[i]);
+      if (i < 2) wait_value(&blocked, i + 2);
+   }
+   for (unsigned i = 0; i < 4; ++i) CHECK(!pthread_join(t[i], NULL));
 }
 
 static integer_t
@@ -222,6 +279,7 @@ main(void)
    for (int i = 1; i <= THREADS; i++)
       CHECK(last[i] == EACH);
    CHECK(ran == 8 + 3000 + THREADS * EACH);
+   ordered_wakes();
    printf("PASS command stream: order, data, full ring, sleeping, waiting, %d threads\n", THREADS);
    return 0;
 }

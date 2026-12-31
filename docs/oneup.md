@@ -1,8 +1,17 @@
-# Argon ONE UP input on the CM5
+# Argon ONE UP on the CM5
 
-This experimental driver targets Pectin with macOS build 26B131. Leave the CM5 USB-C controller in host mode. Keep an external mouse, keyboard and a known-good BOOT configuration for testing. A separate boot image lets you remove this change by restoring the previous kernel selection.
+This branch targets Pectin with macOS build 26B131. Leave the CM5 USB-C controller in host mode. Keep an external mouse, keyboard and a known-good BOOT configuration for testing. Back up the kernel and PectinMetal executable together. After a graphics update, an older kernel may need its original signed bundle before the desktop will start.
 
-## What works
+| Component | Setup and checks |
+| --- | --- |
+| [Battery](oneup-battery.md) | Enable I²C1. Verify the internal battery in `pmset` before retiring a helper. |
+| [Camera and sound](oneup-media.md) | Use **PC Camera** for the webcam and stereo microphone. **USB Audio Device** drives speakers and wired headphones. |
+| [Second display](displays.md#argon-one-up-and-an-external-screen) | Check the panel alongside a monitor or HDMI capture device. The ONE UP workaround can hide HDR controls. |
+| [Sleep and wake](oneup-sleep.md) | Compare the system session, USB services and video decoder before and after a wake. |
+| [Storage](oneup-storage.md) | Check the PCIe link, NVMe queue size and reset count. The smaller queue is an optional kernel build setting. |
+| [Graphics and video](oneup-performance.md) | Measure desktop presentation, GPU rendering and HEVC throughput separately. |
+
+## Keyboard and trackpad
 
 The [hardware-tested revision](https://github.com/paintenzero/pectin-argon-one-up/tree/oneup-v3-tested) is based on [Pectin 2cbd981](https://github.com/Cosmo/pectin/commit/2cbd981df0d40994d20ed23d143f49f13d9c9dc1). A 16 GB CM5 in an Argon ONE UP booted from its internal NVMe SSD. The keyboard fix restored typing. With the native adapter, macOS registered a built-in `AppleMultitouchDevice` for the ONE UP and recognized the 124 × 79 mm sensor. The owner confirmed movement, tapping, physical click and drag, two-finger scrolling, pinch zoom and Mission Control. The fork’s main branch also contains subsequent upstream work.
 
@@ -10,7 +19,7 @@ The [hardware-tested revision](https://github.com/paintenzero/pectin-argon-one-u
 2. Keep `dtoverlay=dwc2,dr_mode=host` in the `[cm5]` section of `BOOT/config.txt`. The built-in input devices need this controller. Save your old config and kernel before selecting a new one. Unmount BOOT before restarting.
 3. Open **System Settings → Trackpad → Point & Click** and turn on **Tap to click**. Use **Scroll & Zoom** and **More Gestures** for pinch and desktop gestures. No input helper is required.
 
-The Apple profile advertises Force Touch. This pad only reports a mechanical switch. Pressure-sensitive clicks and haptic feedback are unavailable even if those controls appear. Earlier Pectin builds on this laptop encountered a sleep hang and restart timeouts. This input patch does not establish sleep or shutdown reliability. Save work before either operation.
+The Apple profile advertises Force Touch. This pad only reports a mechanical switch. Pressure-sensitive clicks and haptic feedback are unavailable even if those controls appear. Earlier Pectin builds on this laptop encountered a sleep hang and restart timeouts. Save work before testing sleep or shutdown.
 
 ## How input reaches macOS
 

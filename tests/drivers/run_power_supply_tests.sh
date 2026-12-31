@@ -5,8 +5,9 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
+object_dir=${1:?missing kernel object directory}
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -Wno-c99-designator -Wno-missing-field-initializers -I"${1:?missing kernel object directory}" -Ikernel/runtime \
+    -Wno-c99-designator -Wno-missing-field-initializers -I"$object_dir" -Ikernel/runtime \
     -Iplatform/bcm2712 -Idrivers/power -Idrivers/storage -Idrivers/wifi \
     tests/drivers/power_supply_test.cpp drivers/power/power_supply.cpp -o "$work/test"
 
@@ -56,4 +57,17 @@ bb8 0;-;-;none
 CASES
 cp "$firmware" "$work/plain"
 set -- "$@" "$work/plain" none
-"$work/test" "$@"
+while [ "$#" -gt 0 ]; do
+    "$work/test" "$1" "$2"
+    shift 2
+done
+echo "PASS power supply: one publication per boot, only what the supply and the bootloader report"
+
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Wno-c99-designator -Wno-missing-field-initializers -I"$object_dir" -Ikernel/runtime \
+    -Iplatform/bcm2712 -Idrivers/power -Idrivers/gpio -Idrivers/display -Idrivers/storage -Idrivers/wifi \
+    tests/drivers/oneup_battery_test.cpp drivers/power/oneup_battery.cpp -o "$work/battery"
+for scenario in adapter-first usb-first no-adapter attach-failed no-gauge not-cm5 stale shutdown mid-read plateau low wake partial; do
+    "$work/battery" "$scenario"
+done
+echo "PASS ONE UP battery telemetry, discovery and power-source updates"

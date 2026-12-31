@@ -16,14 +16,14 @@ void put(OSDictionary *details, const char *key, OSObject *value) noexcept {
 
 // powerd reads AdapterDetails from Apple's IOPMPowerSource. Without a battery it takes nothing else from it, so
 // the energy settings stay those of a desktop Mac.
-void publish() noexcept {
+static IOService *publish_adapter() noexcept {
     const auto &supply = bootdev::power_supply();
-    if (!supply.current) return;
+    if (!supply.current) return nullptr;
     auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/usb-c");
     auto *provider = entry ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService")) : nullptr;
     auto *source = provider ? kpi_IOPMPowerSource_powerSource() : nullptr;
     auto *details = source ? kpi_OSDictionary_withCapacity(6) : nullptr;
-    if (!details) return;
+    if (!details) return nullptr;
     // Only what the supply said about itself. macOS leaves out the lines that are missing here.
     put(details, "Current", kpi_OSNumber_withNumber(supply.current, 32));
     if (supply.millivolts) {
@@ -48,6 +48,16 @@ void publish() noexcept {
     raw("Pi5PowerSupplyID", supply.id.bytes, supply.id.size);
     kpi_IORegistryEntry_setPropBool(source, "BatteryInstalled", false);
     kpi_IORegistryEntry_setPropBool(source, "ExternalConnected", true);
-    if (kpi_IOService_attach(source, provider)) kpi_IOService_registerService(source, 0);
+    if (!kpi_IOService_attach(source, provider)) return nullptr;
+    kpi_IOService_registerService(source, 0);
+    return source;
+}
+
+void publish() noexcept {
+    // BSD can repeat a successful root search. Keep the one service powerd
+    // matched and the battery worker's source stable across those retries.
+    static bool published;
+    if (__atomic_exchange_n(&published, true, __ATOMIC_RELAXED)) return;
+    adapter_ready(publish_adapter());
 }
 } // namespace pectin::supply

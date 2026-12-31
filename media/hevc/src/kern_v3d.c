@@ -32,13 +32,18 @@ bool mhk_create(const struct mhk *k, size_t bytes, bool map, struct mhk_buffer *
     if (IOConnectCallScalarMethod(k->conn, CREATE_BO, &in, 1, out, &n) || !out[0]) return false;
     b->handle = (uint32_t)out[0];
     b->size = bytes;
-    if (!map) return true;
+    if (!map || mhk_map_frame(k, b)) return true;
+    mhk_destroy(k, b);
+    return false;
+}
+bool mhk_map_frame(const struct mhk *k, struct mhk_buffer *b) {
+    if (!b->handle || !b->size) return false;
+    if (b->map) return b->mapped >= b->size;
     mach_vm_address_t at = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(k->conn, b->handle, mach_task_self(), &at, &size, kIOMapAnywhere | kIOMapCopybackCache) ||
-        !at || size < bytes) {
-        b->map = (uint8_t *)at;
-        mhk_destroy(k, b);
+        !at || size < b->size) {
+        if (at) IOConnectUnmapMemory64(k->conn, b->handle, mach_task_self(), at);
         return false;
     }
     b->map = (uint8_t *)at;
@@ -74,14 +79,26 @@ enum mhk_result mhk_submit(const struct mhk *k, const struct mh_job *job, uint64
     if (!r) return n == 1 ? MHK_OK : MHK_FAILED;
     return r == kIOReturnBusy || r == kIOReturnNoResources || r == kIOReturnNoSpace ? MHK_BUSY : MHK_FAILED;
 }
-enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *convert) {
+static enum mhk_result convert_with(const struct mhk *k, const struct mh_convert *convert, uint32_t selector) {
     kern_return_t r;
     do {
         uint64_t took = 0;
         uint32_t n = 1;
-        r = IOConnectCallMethod(k->conn, MH_SEL_CONVERT, 0, 0, convert, sizeof *convert, &took, &n, 0, 0);
+        r = IOConnectCallMethod(k->conn, selector, 0, 0, convert, sizeof *convert, &took, &n, 0, 0);
     } while (r == kIOReturnAborted);        // while it waited for its turn
     return !r ? MHK_OK : r == kIOReturnBusy ? MHK_BUSY : MHK_FAILED;
+}
+enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *convert) {
+    return convert_with(k, convert, MH_SEL_CONVERT);
+}
+enum mhk_result mhk_convert_half(const struct mhk *k, const struct mh_convert *convert) {
+    if (convert->width != 3840 || convert->height != 2160 || convert->x || convert->y ||
+        (convert->offset[0] && convert->offset[0] != 512) || convert->offset[1] % 64 ||
+        convert->stride[0] % 64 || convert->stride[1] % 64 ||
+        convert->stride[0] < 3840 || convert->stride[0] > 4096 || convert->stride[1] < 3840 ||
+        convert->stride[1] > 4096 ||
+        convert->offset[1] < convert->offset[0] + UINT64_C(1080) * convert->stride[0]) return MHK_FAILED;
+    return convert_with(k, convert, MH_SEL_CONVERT_HALF);
 }
 enum mh_state mhk_wait(const struct mhk *k, uint32_t session, uint64_t serial, uint32_t timeout_us, uint32_t *took_us) {
     uint64_t in[3] = {session, serial, timeout_us}, out[2] = {0};

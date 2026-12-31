@@ -93,7 +93,16 @@ int main() {
         const auto good=picture(depth,3840,2160,0,0,3840,2160);
         Tile tiles[max_tiles];
         const auto refused=[&](auto change) { auto p=good; change(p); return !split(p,tiles); };
-        CHECK(split(good,tiles)==7);
+        const unsigned columns=depth==8 ? 5 : 6, span=depth==8 ? 640 : 576;
+        const unsigned count=split(good,tiles);
+        CHECK(count==(depth==8 ? 6u : 7u));
+        for (unsigned i=0;i<count;++i) {
+            const auto &t=tiles[i];
+            CHECK(t.input_x==span*i && t.input_width==(i==6 ? 384u : span));
+            CHECK(!t.cut_left[0] && !t.cut_right[0]);
+            CHECK(t.input[0]==columns*i*good.pitch && t.input[1]==t.input[0]);
+        }
+        for (unsigned w=span/columns;w<=4096;w+=span/columns) one(picture(depth,w,48,0,2,w,38,5));
         CHECK(refused([](Picture &p) { p.depth=9; }));
         CHECK(refused([](Picture &p) { p.width=4098; }));
         CHECK(refused([](Picture &p) { p.x=2; }));

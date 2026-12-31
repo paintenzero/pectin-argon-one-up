@@ -16,7 +16,7 @@ enum stage { QUEUED, DECODING, CONVERTING, THERE };      // DECODING: a converte
 struct job {
     void *token;
     enum mhe_status status;
-    bool hardware, hidden, asynchronous;
+    bool hardware, hidden, asynchronous, half;
     uint64_t serial, since;         // since: when it was submitted
     uint32_t uses;                  // frames it writes or reads
     uint8_t frame, bitstream;
@@ -35,6 +35,7 @@ struct mhe {
     pthread_cond_t change;
     pthread_t worker;
     bool closing, dead, feeding;    // feeding serializes the parser and mhe_decode/mhe_parameters
+    bool can_reduce, half, started; // the chosen size is fixed before input starts
     unsigned references;            // owner, worker, converters, calls in progress
     pthread_mutex_t making;         // around client.make
     unsigned converting;            // jobs that the converters have
@@ -43,6 +44,7 @@ struct mhe {
     struct mhe_info size;           // of their pictures
     bool waiting;                   // the worker can do nothing before the oldest job
     struct mhe_client client;
+    mhe_copy_rows panel_copy;
     struct mhk kernel;
     struct mh_caps caps;
     // Kernel session, replaced only while no job is pending.
@@ -150,6 +152,14 @@ static void describe(const struct hfe_sps *s, struct mhe_info *i) {
     *i = (struct mhe_info){s->width - s->crop[0] - s->crop[1], s->height - s->crop[2] - s->crop[3],
                            s->depth_luma, s->vui.full_range};
 }
+static bool fits_half(const struct hfe_sps *s) {
+    // The panel filter expects progressive 4:2:0 with left-sited chroma.
+    // Omitted VUI locations default to zero. Check the active SPS on every frame.
+    return s && s->profile_idc == 2 && s->chroma_idc == 1 && s->depth_luma == 10 && s->depth_chroma == 10 &&
+           s->width == 3840 && s->height == 2160 && !s->vui.full_range &&
+           !s->vui.field_seq && !s->vui.chroma_loc_top && !s->vui.chroma_loc_bottom &&
+           !(s->crop[0] | s->crop[1] | s->crop[2] | s->crop[3]);
+}
 // Slots are raised to the real number when the size is known. Size and memory
 // decide what is accepted, not the level: Apple's Aerial files declare 6.1.
 static const struct hfe_config setup = {.slots = 1, .max_level_idc = 186};
@@ -184,6 +194,7 @@ static void close_session(struct mhe *e) {
     e->frames = 0;
 }
 static enum mhe_status open_session(struct mhe *e, const struct hfe_sps *s) {
+    if (e->panel_copy && !fits_half(s)) return MHE_UNSUPPORTED;
     const struct mh_caps *c = &e->caps;
     if (s->width > c->max_width || s->height > c->max_height || s->width * s->height > c->max_luma ||
         s->depth_luma > c->max_depth || hfe_sizes(s->width, s->height, s->depth_luma, &e->sizes)) return MHE_UNSUPPORTED;
@@ -194,7 +205,7 @@ static enum mhe_status open_session(struct mhe *e, const struct hfe_sps *s) {
                         .frames = frames, .bitstreams = MH_MAX_BITSTREAMS};
     bool good = true;
     for (unsigned i = 0; good && i < frames; i++) {
-        good = mhk_create(&e->kernel, e->sizes.output, false, &e->frame[i]);
+        good = mhk_create(&e->kernel, e->sizes.output, e->panel_copy != NULL, &e->frame[i]);
         o.frame_bo[i] = e->frame[i].handle;
     }
     for (unsigned i = 0; good && i < MH_MAX_BITSTREAMS; i++) {
@@ -326,24 +337,39 @@ static void software_one(struct mhe *e, struct job *j) {         // e->lock not 
 }
 
 // ---- converters ----
-// The camera processor puts the picture into one of the client's. False only if
+// Transfer a decoded frame to a surface in the client pool. False only if
 // it could not, then the hardware is no use for this stream.
 static bool convert(struct mhe *e, struct job *j) {     // e->lock not held
+    // MH_DONE has retired the decoder write. Keep the existing frame hold
+    // until finish_one, including the cache sync and the entire copy.
+    mhe_copy_rows copy = e->panel_copy;
+    if (copy) {
+        if (j->frame >= e->frames || j->half != (e->panel_copy != NULL)) return false;
+        const struct mhk_buffer *f = &e->frame[j->frame];
+        if (!f->handle || !f->map || e->sizes.output != f->size || f->size > f->mapped || !mhk_sync(&e->kernel, f))
+            return false;
+        const struct mhe_columns columns = {f->map, e->sizes.output, e->sizes.luma_pitch,
+                                            e->sizes.chroma_offset, j->left, j->top};
+        j->taken = copy(e->client.context, &j->info, &columns);
+        return j->taken != NULL;
+    }
     struct mhe_surface s;
     pthread_mutex_lock(&e->making);
     void *made = e->client.make(e->client.context, &j->info, &s);
     pthread_mutex_unlock(&e->making);
-    if (!made) return true;
+    if (!made) return !j->half;
     const struct mh_convert c = {.version = MH_VERSION, .session = e->session, .frame = j->frame, .surface = s.id,
-        .x = j->left, .y = j->top, .width = j->info.width, .height = j->info.height,
+        .x = j->left, .y = j->top, .width = j->half ? 3840 : j->info.width, .height = j->half ? 2160 : j->info.height,
         .offset = {s.offset[0], s.offset[1]}, .stride = {s.stride[0], s.stride[1]}};
-    if (mhk_convert(&e->kernel, &c) == MHK_OK) { j->taken = made; return true; }
+    enum mhk_result result = j->half ? mhk_convert_half(&e->kernel, &c) : mhk_convert(&e->kernel, &c);
+    if (result == MHK_OK) { j->taken = made; return true; }
     e->client.drop(made);
     return false;
 }
 // The oldest job, or the one behind it once that is decoded and nothing speaks
 // against working on both. e->lock held.
 static struct job *to_convert(struct mhe *e) {
+    if (e->panel_copy && e->converting) return NULL;   // one CPU transfer per session
     for (unsigned i = 0; i < e->count && i < MH_MAX_CONVERSIONS; i++) {
         struct job *j = &e->job[(e->head + e->finished + i) % JOBS];
         if (!j->hardware || j->epoch != e->epoch) return 0;
@@ -547,7 +573,10 @@ static enum mhe_status create(const uint8_t *data, size_t size, const struct mhe
         e->sets = 0;
         e->soft = e->forever = true;
         r = keep_hvcc(&e->sets, data, size) && software_wants(e) ? MHE_OK : MHE_UNSUPPORTED;
-    } else r = s && mhk_connect(&e->kernel) && mhk_query(&e->kernel, &e->caps) ? open_session(e, s) : MHE_UNSUPPORTED;
+    } else {
+        r = s && mhk_connect(&e->kernel) && mhk_query(&e->kernel, &e->caps) ? open_session(e, s) : MHE_UNSUPPORTED;
+        e->can_reduce = !r && (e->caps.features & MH_CAP_HALF_4K10) && fits_half(s);
+    }
     if (!r) {
         pthread_attr_t a;
         pthread_attr_init(&a);
@@ -583,6 +612,45 @@ bool mhe_in_software(struct mhe *e) {
     bool r = e->soft;
     pthread_mutex_unlock(&e->lock);
     return r;
+}
+
+bool mhe_can_reduce(const struct mhe *e) { return e && e->can_reduce; }
+bool mhe_reduce(struct mhe *e, bool half) {
+    if (!mhe_can_reduce(e)) return false;
+    pthread_mutex_lock(&e->lock);
+    bool ok = !e->closing && (!e->panel_copy || half) && (!e->started || e->half == half);
+    if (ok && !e->started) e->half = half;
+    pthread_mutex_unlock(&e->lock);
+    return ok;
+}
+bool mhe_reduced(struct mhe *e) {
+    if (!mhe_can_reduce(e)) return false;
+    pthread_mutex_lock(&e->lock);
+    bool half = e->half;
+    pthread_mutex_unlock(&e->lock);
+    return half;
+}
+
+// Session-local opt-in, after reduction is selected and before any submission.
+// The submitter takes the same lock before setting started. Partially mapped
+// buffers stay owned by the session and follow normal teardown on failure.
+bool mhe_enable_panel(struct mhe *e, mhe_copy_rows copy) {
+    if (!copy || !mhe_can_reduce(e)) return false;
+    pthread_mutex_lock(&e->lock);
+    bool ok = !e->closing && !e->started && e->half && e->open && e->frames &&
+        e->width == 3840 && e->height == 2160 && e->depth == 10;
+    for (unsigned i = 0; ok && i < e->frames; ++i)
+        ok = mhk_map_frame(&e->kernel, &e->frame[i]);
+    if (ok) e->panel_copy = copy;
+    pthread_mutex_unlock(&e->lock);
+    return ok;
+}
+bool mhe_panel_enabled(struct mhe *e) {
+    if (!mhe_can_reduce(e)) return false;
+    pthread_mutex_lock(&e->lock);
+    bool on = e->panel_copy != NULL;
+    pthread_mutex_unlock(&e->lock);
+    return on;
 }
 
 // ---- input ----
@@ -622,7 +690,11 @@ static enum mhe_status submit(struct mhe *e, const struct hfe_picture *p, unsign
     const struct hfe_sps *s = hfe_active_sps(&e->fe);
     struct mhe_info i;
     describe(s, &i);
-    struct job j = {.token = token, .hardware = true, .asynchronous = flags & MHE_ASYNCHRONOUS, .hidden = flags & MHE_HIDDEN || !p->shown,
+    // Keep references and the compressed stream at coded size. Only this output surface is smaller.
+    const bool half = e->half && fits_half(s);
+    if (e->panel_copy && !half) return MHE_UNSUPPORTED;
+    if (half) { i.width = 1920; i.height = 1080; }
+    struct job j = {.token = token, .hardware = true, .half = half, .asynchronous = flags & MHE_ASYNCHRONOUS, .hidden = flags & MHE_HIDDEN || !p->shown,
         .status = p->shown ? MHE_OK : MHE_SKIPPED, .uses = 1u << p->slot, .frame = p->slot,
         .bitstream = bitstream, .info = i, .left = s->crop[0], .top = s->crop[2], .kept = k, .overlap = e->overlap && k && k->kind == KEPT_CRA};
     for (unsigned r = 0; r < p->ref_count; r++) {
@@ -801,8 +873,12 @@ static enum mhe_status sample(struct mhe *e, struct kept *k, void *token, unsign
     if (building && !r) { r = translate(hfe_finish(&e->fe, &fifo, &picture)); done = !r; }
     look_up(&e->fe, k);
     if (done && !r) {
+        // A B picture can already be first in display order. Register its
+        // slot before returning outputs to the parser, or the next picture
+        // may choose this same slot and wait for its conversion unnecessarily.
+        enum mhe_status status = submit(e, &picture, (unsigned)bitstream, bytes, token, k, flags);
         collect_outputs(e);
-        return submit(e, &picture, (unsigned)bitstream, bytes, token, k, flags);
+        return status;
     }
     if (r) hfe_resync(&e->fe);
     if (hard) {
@@ -828,6 +904,7 @@ static bool may_return(struct mhe *e) {
 enum mhe_status mhe_decode(struct mhe *e, const uint8_t *data, size_t size, void *token, int64_t shown, unsigned flags) {
     pthread_mutex_lock(&e->lock);
     if (e->closing) { pthread_mutex_unlock(&e->lock); return MHE_SKIPPED; }
+    e->started = true;
     e->references++;
     while (e->finished + e->count > JOBS - SPARE || (e->bytes > QUEUE_LIMIT && e->finished + e->count)) {
         if (!on_worker(e)) pthread_cond_wait(&e->change, &e->lock);

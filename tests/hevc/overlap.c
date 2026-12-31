@@ -10,10 +10,12 @@
 #include <string.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); fflush(stdout); _exit(1); } } while (0)
-enum { IDR = 19, CRA = 21, TRAIL = 1, RASL = 9, PICTURES = 4096, FILMS = 2, NEVER = 1 << 30 };
+enum { IDR = 19, CRA = 21, TRAIL_N = 0, TRAIL = 1, RASL = 9, PICTURES = 4096, FILMS = 2, NEVER = 1 << 30 };
 
 // ---- parser: a slice holds only the number of its picture and refers to the one before ----
 static struct hfe_sps base = {.valid = 1, .width = 128, .height = 128, .depth_luma = 8, .max_dpb = 4, .crop = {0, 0, 0, 0}};
+static uint32_t features;
+static atomic_uint halves;
 const struct hfe_sps *hfe_active_sps(const struct hfe_decoder *d) { return &d->sps[0]; }
 enum hfe_status hfe_init(struct hfe_decoder *d, const struct hfe_config *c) {
     memset(d, 0, sizeof *d);
@@ -44,8 +46,8 @@ enum hfe_status hfe_nal(struct hfe_decoder *d, const uint8_t *nal, size_t n, uin
     if (key) d->skip_rasl = d->need_irap;
     d->need_irap = 0;
     for (int i = 0; i < HFE_MAX_SLOTS; i++) d->dpb[i].reference = 0;
-    if (!key && before >= 0) d->dpb[before].reference = 2;
-    d->dpb[slot] = (struct hfe_frame){.used = 1, .reference = 1, .held = 1};
+    if (!key && before >= 0) d->dpb[before].reference = type == TRAIL_N ? 1 : 2;
+    d->dpb[slot] = (struct hfe_frame){.used = 1, .reference = type != TRAIL_N, .held = 1};
     d->picture = (struct hfe_picture){.slot = (uint8_t)slot, .shown = 1, .commands = 1, .ref_count = !key, .ref_slot = {(uint8_t)(before < 0 ? 0 : before)}};
     fifo->entry[0] = 0;
     fifo->count = 1;
@@ -71,6 +73,9 @@ static struct picture picture[PICTURES * 4];
 static atomic_int pictures, alive;
 
 // ---- the two units, shared by all films ----
+struct cpu_frame { unsigned owner, slot; int number; bool synced; };
+static atomic_uint panel_syncs, panel_outputs, panel_active;
+static atomic_bool fail_map, fail_sync;
 struct service {
     bool used;
     struct mhk_buffer frame[MH_MAX_FRAMES], stream[MH_MAX_BITSTREAMS];
@@ -111,7 +116,11 @@ static void *decoder(void *argument) {
         pthread_mutex_lock(&lock);
         CHECK(!s->reading[j.frame]);
         if (number == dead_picture) dead = true;
-        if (good) s->content[j.frame] = number;
+        if (good) {
+            s->content[j.frame] = number;
+            struct cpu_frame *m = (void *)s->frame[j.frame].map;
+            if (m) { m->number = number; m->synced = false; }
+        }
         s->state[serial] = dead ? MH_DEAD : good ? MH_DONE : MH_ERROR;
         pthread_cond_broadcast(&change);
     }
@@ -129,7 +138,7 @@ bool mhk_connect(struct mhk *k) {
 void mhk_disconnect(struct mhk *k) { pthread_mutex_lock(&lock); services[k->conn].used = false; pthread_mutex_unlock(&lock); }
 bool mhk_query(const struct mhk *k, struct mh_caps *c) {
     (void)k;
-    *c = (struct mh_caps){MH_VERSION, !dead, 4096, 4096, 1 << 24, 10, 4, 0};
+    *c = (struct mh_caps){MH_VERSION, !dead, 4096, 4096, 1 << 24, 10, 4, features};
     return !dead;
 }
 bool mhk_create(const struct mhk *k, size_t n, bool map, struct mhk_buffer *b) {
@@ -137,11 +146,37 @@ bool mhk_create(const struct mhk *k, size_t n, bool map, struct mhk_buffer *b) {
     *b = (struct mhk_buffer){(uint32_t)++handles, map ? malloc(n) : 0, n, n};
     return true;
 }
+bool mhk_map_frame(const struct mhk *k, struct mhk_buffer *b) {
+    struct service *s = &services[k->conn];
+    pthread_mutex_lock(&lock);
+    CHECK(!s->serial);
+    bool ok = false;
+    for (unsigned i = 0; i < MH_MAX_FRAMES; ++i) if (s->frame[i].handle == b->handle) {
+        if (fail_map && i == 2) break;
+        if (!b->map) b->map = calloc(1, b->size);
+        CHECK(b->map && b->size >= sizeof(struct cpu_frame) && b->mapped >= b->size);
+        *(struct cpu_frame *)b->map = (struct cpu_frame){k->conn, i, -1, false};
+        s->frame[i] = *b;
+        ok = true;
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
 void mhk_destroy(const struct mhk *k, struct mhk_buffer *b) { (void)k; free(b->map); *b = (struct mhk_buffer){0}; }
 bool mhk_sync(const struct mhk *k, const struct mhk_buffer *b) {
     // Remembers where the bytes of the next job are.
     pthread_mutex_lock(&lock);
-    services[k->conn].stream[0] = *b;
+    struct service *s = &services[k->conn];
+    for (unsigned i = 0; i < MH_MAX_FRAMES; ++i) if (s->frame[i].handle == b->handle) {
+        struct cpu_frame *m = (void *)b->map;
+        CHECK(m && m->owner == k->conn && m->slot == i && m->number == s->content[i] && !m->synced);
+        m->synced = true;
+        ++panel_syncs;
+        pthread_mutex_unlock(&lock);
+        return !fail_sync;
+    }
+    s->stream[0] = *b;
     pthread_mutex_unlock(&lock);
     return true;
 }
@@ -152,6 +187,8 @@ bool mhk_open(const struct mhk *k, const struct mh_open *o, uint32_t *session) {
     memset(s->state, 0, sizeof s->state);
     s->head = s->count = s->serial = 0;
     s->closing = false;
+    memset(s->frame, 0, sizeof s->frame);
+    for (unsigned i = 0; i < o->frames; ++i) s->frame[i].handle = o->frame_bo[i];
     return !dead && !pthread_create(&s->decoder, 0, decoder, s);
 }
 void mhk_close(const struct mhk *k, uint32_t session) {
@@ -220,6 +257,12 @@ enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *c) {
     return good ? MHK_OK : MHK_FAILED;
 }
 
+enum mhk_result mhk_convert_half(const struct mhk *k, const struct mh_convert *c) {
+    CHECK((features & MH_CAP_HALF_4K10) && !c->x && !c->y && c->width == 3840 && c->height == 2160);
+    CHECK(picture[c->surface].width == 1920);
+    ++halves;
+    return mhk_convert(k, c);
+}
 // ---- the client ----
 struct film {
     struct mhe *engine;
@@ -355,6 +398,14 @@ static void plain(void) {
     CHECK(f->shown == 600 && !f->missing && !f->soft_shown);
     printf("%d of 600 pictures got ready while the camera processor had another one\n", together);
     CHECK(together > 300);                  // this is the point of it
+    // Each non-reference picture can be displayed immediately. Giving its
+    // slot back before submission serializes the whole sequence on one slot.
+    const int before = together;
+    feed(f, IDR, 600, 0);
+    for (int i = 601; i < 801; i++) feed(f, TRAIL_N, i, 0);
+    mhe_finish(f->engine);
+    CHECK(f->shown == 801 && !f->missing && !f->soft_shown);
+    CHECK(together - before > 100);
     stop(f);
 }
 static void seek(void) {
@@ -470,9 +521,115 @@ static void size(void) {
     CHECK(!f->missing && f->shown == f->count);
     stop(f);
 }
+static void siting(unsigned variant) {
+    base.vui.field_seq = variant == 1;
+    base.vui.chroma_loc_top = variant == 2 ? 1 : 0;
+    base.vui.chroma_loc_bottom = variant == 3 ? 5 : 0;
+}
+static void reduced(void) {
+    const struct hfe_sps saved = base;
+    base.width = 3840; base.height = 2160; base.profile_idc = 2;
+    base.depth_luma = base.depth_chroma = 10; base.chroma_idc = 1;
+    // No capability on an older kernel. No reduction if the client did not request it.
+    for (unsigned i = 0; i < 8; ++i) {
+        halves = 0;
+        siting(i > 4 ? i - 4 : 0);
+        features = i ? MH_CAP_HALF_4K10 : 0;
+        base.vui.full_range = i == 2;
+        base.depth_luma = base.depth_chroma = i == 3 ? 8 : 10;
+        struct film *f = start();
+        bool accepts = i == 1 || i == 4;
+        CHECK(mhe_can_reduce(f->engine) == accepts && !mhe_reduced(f->engine));
+        if (i != 1) CHECK(mhe_reduce(f->engine, true) == accepts);
+        bool half = i == 4;
+        if (half) {
+            CHECK(mhe_reduce(f->engine, false) && !mhe_reduced(f->engine));
+            CHECK(mhe_reduce(f->engine, true));
+        }
+        play(f, 0, 12);
+        CHECK(mhe_reduced(f->engine) == half && !mhe_reduce(f->engine, !half));
+        mhe_finish(f->engine);
+        CHECK(f->shown == 12 && !f->missing && !f->soft_shown && f->width == (half ? 1920 : 3840));
+        CHECK(halves == (half ? 12 : 0));
+        if (half) {
+            // Same coded extent, different crop. Never dispatch a cropped frame to the half path.
+            uint8_t h[128];
+            size_t n = hvcc(h, 16);
+            CHECK(!mhe_parameters(f->engine, h, n));
+            play(f, 12, 12);
+            mhe_finish(f->engine);
+            CHECK(f->width == 3824 && f->shown == 24 && halves == 12);
+            // An in-stream SPS change may switch field order or chroma location.
+            // Resume half output only when the progressive left-sited SPS returns.
+            for (unsigned change = 1; change <= 4; ++change) {
+                siting(change % 4);
+                n = hvcc(h, 0);
+                CHECK(!mhe_parameters(f->engine, h, n));
+                play(f, 24 + 3 * (change - 1), 3);
+                mhe_finish(f->engine);
+                CHECK(f->shown == 24 + 3 * change && !f->missing && !f->soft_shown);
+                CHECK(f->width == (change == 4 ? 1920 : 3840) && halves == (change == 4 ? 15 : 12));
+            }
+        }
+        stop(f);
+    }
+    base = saved;
+    features = 0;
+}
+static void *copy_panel(void *context, const struct mhe_info *i, const struct mhe_columns *c) {
+    CHECK(i->width == 1920 && i->height == 1080 && i->depth == 10 && !i->full_range);
+    CHECK(c->bytes == 16588800 && c->pitch == 414720 && c->chroma == 276480 && !c->x && !c->y);
+    const struct cpu_frame *m = (const void *)c->base;
+    CHECK(m && m->synced && m->slot < MH_MAX_FRAMES && m->number >= 0);
+    struct service *s = &services[m->owner];
+    CHECK(!panel_active++ && !s->reading[m->slot]++);
+    struct mhe_surface target;
+    struct picture *p = make(context, i, &target);
+    p->number = m->number;
+    usleep(100);
+    CHECK(m->number == p->number && !--s->reading[m->slot] && !--panel_active);
+    p->ready = true;
+    ++panel_outputs;
+    return p;
+}
+static void panel(void) {
+    const struct hfe_sps saved = base;
+    base.width = 3840; base.height = 2160; base.profile_idc = 2;
+    base.depth_luma = base.depth_chroma = 10; base.chroma_idc = 1;
+    const unsigned prior = conversions;
+    features = MH_CAP_HALF_4K10;
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        struct film *f = start();
+        CHECK(!mhe_panel_enabled(f->engine) && !mhe_enable_panel(f->engine, copy_panel));
+        CHECK(mhe_reduce(f->engine, true) && !mhe_enable_panel(f->engine, NULL));
+        fail_map = variant == 0;
+        CHECK(mhe_enable_panel(f->engine, copy_panel) == !fail_map);
+        CHECK(mhe_panel_enabled(f->engine) == !fail_map);
+        if (!variant) { stop(f); continue; }
+        CHECK(!mhe_reduce(f->engine, false));
+        panel_syncs = panel_outputs = 0;
+        play(f, 0, 60);
+        mhe_finish(f->engine);
+        CHECK(!mhe_enable_panel(f->engine, copy_panel));
+        CHECK(f->shown == 60 && !f->missing && !f->soft_shown && panel_syncs == 60 && panel_outputs == 60);
+        uint8_t h[128];
+        if (variant == 1) siting(2);
+        if (variant == 2) fail_sync = true;
+        size_t n = hvcc(h, variant == 3 ? 16 : 0);
+        CHECK(!mhe_parameters(f->engine, h, n));
+        play(f, 60, 3);
+        mhe_finish(f->engine);
+        CHECK(f->soft_shown + f->missing == 3 && panel_outputs == 60 && conversions == (int)prior);
+        stop(f);
+        siting(0);
+        fail_sync = false;
+    }
+    base = saved;
+    features = 0;
+}
 int main(int count, char **arguments) {
     static const struct { const char *name; void (*run)(void); } all[] = {{"plain", plain}, {"seek", seek}, {"pause", pause_}, {"close", close_},
-        {"two", two}, {"errors", errors}, {"refused", refused}, {"late", late}, {"lost", lost}, {"size", size}};
+        {"two", two}, {"errors", errors}, {"refused", refused}, {"late", late}, {"lost", lost}, {"size", size}, {"reduced", reduced}, {"panel", panel}};
     alarm(60);              // somebody waits forever
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (count < 2 || !strcmp(arguments[1], all[i].name)) {
         all[i].run();

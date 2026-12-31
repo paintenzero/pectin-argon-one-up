@@ -29,6 +29,7 @@
 #include "platform.hpp"
 #include "vma2_kpi.hpp"
 #include "v3d71_hw.hpp"
+#include "v3d_service.hpp"
 
 namespace pectin::display {
 
@@ -419,7 +420,11 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     using Show = film::Layers::Show;
     const auto show = film_show(d);
     // Before the list names it, and also while nothing is shown.
-    if (&d == &g_primary) g_film.windows.lists[(slot - slot_a) / kListWords] = show == Show::film ? g_film.windows.current : film::Windows::none;
+    if (&d == &g_primary) {
+        const unsigned list = (slot - slot_a) / kListWords;
+        g_film.windows.lists[list] = show == Show::film ? g_film.windows.current : film::Windows::none;
+        d.scan_stats.film_list(list, !d.blanked && show == Show::film);
+    }
     if (d.blanked) {
         g_hvs.wr32(base, hvs::end);
     } else {
@@ -458,6 +463,7 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
 
 // The desktop takes its place again with the next list. The pictures go back when no list needs them.
 void film_ended_locked() noexcept {
+    g_primary.scan_stats.clear_film_lists();
     g_film.windows.current = film::Windows::none;
     g_film.client = nullptr;
 }
@@ -646,11 +652,13 @@ inline MfbUcState *uc_state(void *self) noexcept {
 // Which lists the hardware uses: the one on the screen and the one that comes next. The first says nothing
 // while the output is off. fb_lock.
 struct ListsInUse { unsigned live, armed; };
-ListsInUse film_lists_locked(const DisplayState &d) noexcept {
+ListsInUse film_lists_locked(DisplayState &d) noexcept {
     const auto index = [](uint32_t at) { at &= 0xfffu; return at < list_base(false) ? ~0u : (at - list_base(false)) / kListWords; };
     const bool running = g_hvs.rd32(hvs_status_reg(d.hvs_ch)) >> 13 & 3u;
     const uint32_t live = g_hvs.rd32(hvs_dl_reg(d.hvs_ch)), armed = g_hvs.rd32(hvs_lptrs_reg(d.hvs_ch));
-    return {running ? index(live) : ~0u, index(armed)};
+    const unsigned visible = running ? index(live) : ~0u;
+    if (d.hvs_cursor_ready && !d.blocked() && !d.blanked) d.scan_stats.observe_film(visible);
+    return {visible, index(armed)};
 }
 
 /* Notification ports and hot-plug callouts of the IOMobileFramebuffer user clients
@@ -732,8 +740,9 @@ void finish_film_swap(MfbUcState &st) noexcept {
     kpi_IOLockLock(d.fb_lock);
     const auto &w = g_film.windows;
     const auto lists = film_lists_locked(d);
-    const bool waits = g_film.client == &st && w.current != w.none && d.hvs_cursor_ready && !d.blocked() &&
-                       lists.live != ~0u && (lists.live >= 3 || w.lists[lists.live] != w.current);
+    const bool active = g_film.client == &st && w.current != w.none && d.hvs_cursor_ready && !d.blocked() &&
+                        lists.live != ~0u;
+    const bool waits = d.scan_stats.wait_for_film(active, lists.live < 3 && w.lists[lists.live] == w.current);
     kpi_IOLockUnlock(d.fb_lock);
     if (waits) return;
     st.swaps.complete(st.film_ticket);
@@ -2132,6 +2141,7 @@ static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsig
         w.current = window;
         g_film.layers.picture(id);
         g_film.client = &st;
+        ++d.scan_stats.film_armed;
         commit_planes_locked(d);
     } else if (g_film.layers.refuse()) {
         g_film.client = &st;
@@ -3373,6 +3383,17 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
             }
         }
     }
+
+    // QuartzCore caches its scaler choice for the session, across both ports.
+    // Keep the ONE UP on the GPU path even when another monitor is attached
+    // after login. Preserve both displays' actual EDIDs and color timings.
+    uint32_t revision = 0;
+    (void)mbox::get_board_rev(&revision);
+    const auto oneup = [revision](const DisplayState &d) {
+        const auto &m = d.edid_mode;
+        return d.has_edid && hdr::oneup_panel(revision, m.manufacturer, m.product_id, m.width, m.height);
+    };
+    if (!oneup(g_primary) && !oneup(g_secondary)) v3d_svc::publish_hdr_capability();
 
     // Both the registry property and GetDigitalOutState are visible at registration.
     uint32_t hotplug_mode = 1u;

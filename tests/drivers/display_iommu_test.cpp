@@ -154,7 +154,10 @@ bool start() noexcept { return true; }
 bool run(const Job &,uint32_t &us) noexcept { us=1; std::this_thread::sleep_for(std::chrono::microseconds(30)); return true; }
 }
 namespace pectin::mbox {
-void query_telemetry(Telemetry &t) noexcept { t={}; t.board_rev=1u<<23|4u<<12; t.temp_millic=50000; }
+uint32_t revision=1u<<23|4u<<12, millic=50000;
+unsigned readings=0;
+uint32_t cached_board_rev() noexcept { return revision; }
+uint32_t firmware_temperature_millic() noexcept { ++readings; return millic; }
 bool hevc_clocks_hold(uint32_t &v,volatile uint32_t *&m) noexcept { v=0x202; m=apb_words; return true; }
 bool hevc_clocks_live() noexcept { return true; }
 bool hevc_clocks_owned() noexcept { return true; }
@@ -203,7 +206,29 @@ void shows(unsigned window,const Memory &m,uint64_t bytes) {
     for (uint64_t o=(bytes+4095)/4096*4096;o<display::iommu::window_bytes;o+=4096)
         CHECK(!word(where(display::iommu::address(window)+o)));
 }
+void admission() {
+    const auto board=mbox::revision;
+    mbox::revision=0;
+    CHECK(!engine::suitable() && !engine::healthy());
+    mbox::revision=1u<<23|3u<<12;
+    CHECK(!engine::suitable() && !engine::healthy());
+    mbox::revision=4u<<12;
+    CHECK(!engine::suitable() && !engine::healthy());
+    mbox::revision=board;
+    CHECK(engine::suitable() && mbox::readings==0);
+    mbox::millic=0;
+    CHECK(!engine::healthy());
+    mbox::millic=74999;
+    CHECK(engine::healthy());
+    mbox::millic=75000;
+    CHECK(engine::suitable() && !engine::healthy());
+    mbox::millic=75001;
+    CHECK(!engine::healthy());
+    mbox::millic=50000;
+    CHECK(engine::healthy() && mbox::readings==5);
+}
 int run_case(const char *name) {
+    admission();
     using namespace display;
     if (!std::strcmp(name,"small-bypass")) info|=1u<<28;
     if (!std::strcmp(name,"old-unit")) info=0x20804773u;

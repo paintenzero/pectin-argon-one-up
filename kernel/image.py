@@ -19,6 +19,22 @@ DEVICE_TREES = (
 )
 
 
+def nvme_arguments(arguments, depth, hmb_mb=None):
+    """Keep the XNU profile unchanged unless a storage override was requested."""
+    for key, value, allowed in (
+        ("pectin_nvme_qd", depth, ("16", "64")),
+        ("pectin_nvme_hmb_mb", hmb_mb, ("0",)),
+    ):
+        if value is None:
+            continue
+        if value not in allowed:
+            raise ValueError(f"{key.upper()} must be {' or '.join(allowed)}")
+        if any(arg.partition("=")[0] == key for arg in arguments.split()):
+            raise ValueError(f"The kernel profile already sets {key}")
+        arguments = f"{arguments.rstrip()} {key}={value}".lstrip()
+    return arguments
+
+
 def verify_boot_files(boot):
     """Check the shared firmware payload before selecting any drive."""
     if (boot / "cmdline.txt").exists():

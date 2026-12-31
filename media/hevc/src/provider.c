@@ -1,12 +1,16 @@
 #include "provider.h"
 #include "engine.h"
+#include "registration.h"
 #include "software.h"
+#include "panel10.h"
+#include <libkern/OSCacheControl.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <stdatomic.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 typedef struct CMBaseProtocolVTable CMBaseProtocolVTable;
 typedef struct CMBaseProtocolTable CMBaseProtocolTable;
@@ -32,10 +36,14 @@ static void note(const char *what, int value) { if (mhp_note) mhp_note(what, val
 #define STRINGS(X) \
     X(kCVPixelBufferPixelFormatTypeKey) X(kCVPixelBufferWidthKey) X(kCVPixelBufferHeightKey) X(kCVPixelBufferIOSurfacePropertiesKey) \
     X(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) X(kCMFormatDescriptionExtension_ContainsAlphaChannel) \
-    X(kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding) X(kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)
+    X(kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding) X(kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder) \
+    X(kVTDecompressionPropertyKey_ReducedResolutionDecode) X(kVTDecompressionResolutionKey_Width) X(kVTDecompressionResolutionKey_Height) \
+    X(kVTPropertyReadWriteStatusKey) X(kVTPropertyReadWriteStatus_ReadWrite)
+#define PANEL_FUNCTIONS(X) X(CVPixelBufferGetPlaneCount) X(CVPixelBufferGetWidthOfPlane) X(CVPixelBufferGetHeightOfPlane)
 static struct {
 #define X(name) __typeof__(&name) name;
     FUNCTIONS(X)
+    PANEL_FUNCTIONS(X)
 #undef X
 #define X(name) const CFStringRef *name;
     STRINGS(X)
@@ -46,6 +54,10 @@ static bool resolve(void) {
 #define X(name) if (!(*(void **)&vt.name = dlsym(RTLD_DEFAULT, #name))) return false;
     FUNCTIONS(X)
     STRINGS(X)
+#undef X
+    // A missing plane accessor disables only the optional Cinema property.
+#define X(name) *(void **)&vt.name = dlsym(RTLD_DEFAULT, #name);
+    PANEL_FUNCTIONS(X)
 #undef X
     return (*(void **)&vt.registerDecoder = dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo")) != 0 && mhs_resolve();
 }
@@ -124,6 +136,44 @@ static void *make_picture(void *context, const struct mhe_info *i, struct mhe_su
         s->stride[plane] = (uint32_t)vt.CVPixelBufferGetBytesPerRowOfPlane(b, plane);
     }
     vt.CVPixelBufferUnlockBaseAddress(b, 0);
+    return b;
+}
+// Optional, explicitly requested by ONE UP Cinema for one reduced session.
+// The source belongs to this decoder and remains held through the callback.
+#define PANEL_CPU_KEY CFSTR("local.oneup.cinema.CPUScale.v1")
+static bool panel_available(const struct provider *p) {
+    if (!p || p->software || !mhe_can_reduce(p->engine) || !vt.CVPixelBufferGetPlaneCount ||
+        !vt.CVPixelBufferGetHeightOfPlane || !vt.CVPixelBufferGetWidthOfPlane) return false;
+    const char *name = getprogname();
+    return name && !strcmp(name, "Cinema");
+}
+static bool panel_surface(CVPixelBufferRef b, IOSurfaceRef memory, struct panel_output *out) {
+    if (!IOSurfaceGetID(memory) || IOSurfaceGetWidth(memory) != 1920 || IOSurfaceGetHeight(memory) != 1080 ||
+        IOSurfaceGetPixelFormat(memory) != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+        IOSurfaceGetPlaneCount(memory) != 2 || vt.CVPixelBufferGetPlaneCount(b) != 2) return false;
+    out->base = IOSurfaceGetBaseAddress(memory);
+    out->size = IOSurfaceGetAllocSize(memory);
+    for (unsigned k = 0; k < 2; ++k) {
+        const size_t width = 1920u >> k, rows = 1080u >> k;
+        out->plane[k] = vt.CVPixelBufferGetBaseAddressOfPlane(b, k);
+        out->stride[k] = vt.CVPixelBufferGetBytesPerRowOfPlane(b, k);
+        if (out->plane[k] != IOSurfaceGetBaseAddressOfPlane(memory, k) ||
+            out->stride[k] != IOSurfaceGetBytesPerRowOfPlane(memory, k) ||
+            vt.CVPixelBufferGetWidthOfPlane(b, k) != width || IOSurfaceGetWidthOfPlane(memory, k) != width ||
+            vt.CVPixelBufferGetHeightOfPlane(b, k) != rows || IOSurfaceGetHeightOfPlane(memory, k) != rows) return false;
+    }
+    return true;
+}
+static void *copy_panel(void *context, const struct mhe_info *i, const struct mhe_columns *c) {
+    if (!panel_input(i, c)) return NULL;
+    CVPixelBufferRef b = fresh(context, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 1920, 1080);
+    IOSurfaceRef memory = b ? vt.CVPixelBufferGetIOSurface(b) : NULL;
+    if (!memory || vt.CVPixelBufferLockBaseAddress(b, 0)) { if (b) drop(b); return NULL; }
+    struct panel_output out;
+    bool ok = panel_surface(b, memory, &out) && panel_write(i, c, &out);
+    for (unsigned k = 0; ok && k < 2; ++k)
+        ok = !sys_cache_control(kCacheFunctionFlushDcache, out.plane[k], out.stride[k] * (1080u >> k));
+    if (vt.CVPixelBufferUnlockBaseAddress(b, 0) || !ok) { drop(b); return NULL; }
     return b;
 }
 static void *software_open(void *context, const struct kept *k) {
@@ -282,25 +332,72 @@ static Boolean accepts(VTVideoDecoderRef object, CMVideoFormatDescriptionRef for
     if (old) CFRelease(old);
     return same;
 }
-static OSStatus copy_property(CMBaseObjectRef object, CFStringRef key, CFAllocatorRef allocator, void *out) {
-    (void)allocator;
-    if (!CFEqual(key, *vt.kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) return kVTPropertyNotSupportedErr;
+// This optional property changes only the output of the current decompression session.
+// The converter continues to read the full coded picture. No hidden or cropped pixels may enter it.
+static bool positive_dimension(CFDictionaryRef d, CFStringRef key, int *out) {
+    CFNumberRef n = CFDictionaryGetValue(d, key);
+    return n && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberIntType, out) && *out > 0;
+}
+static OSStatus set_property(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
     struct provider *p = self_of(object);
+    if (CFEqual(key, PANEL_CPU_KEY)) {
+        if (!panel_available(p)) return kVTPropertyNotSupportedErr;
+        if (value == kCFBooleanFalse) return mhe_panel_enabled(p->engine) ? kVTPropertyReadOnlyErr : noErr;
+        if (value != kCFBooleanTrue) return kVTParameterErr;
+        return mhe_enable_panel(p->engine, copy_panel) ? noErr : kVTPropertyReadOnlyErr;
+    }
+    if (!CFEqual(key, *vt.kVTDecompressionPropertyKey_ReducedResolutionDecode) || !mhe_can_reduce(p->engine))
+        return kVTPropertyNotSupportedErr;
+    int width = 3840, height = 2160;
+    if (value && (CFGetTypeID(value) != CFDictionaryGetTypeID() ||
+        !positive_dimension(value, *vt.kVTDecompressionResolutionKey_Width, &width) ||
+        !positive_dimension(value, *vt.kVTDecompressionResolutionKey_Height, &height))) return kVTParameterErr;
+    // VideoToolbox asks for the smallest supported output at least as large as the request.
+    if (width > 3840 || height > 2160) return kVTParameterErr;
+    return mhe_reduce(p->engine, width <= 1920 && height <= 1080) ? noErr : kVTPropertyReadOnlyErr;
+}
+static OSStatus copy_property(CMBaseObjectRef object, CFStringRef key, CFAllocatorRef allocator, void *out) {
+    struct provider *p = self_of(object);
+    if (CFEqual(key, PANEL_CPU_KEY)) {
+        if (!panel_available(p)) return kVTPropertyNotSupportedErr;
+        *(CFTypeRef *)out = CFRetain(mhe_panel_enabled(p->engine) ? kCFBooleanTrue : kCFBooleanFalse);
+        return noErr;
+    }
+    if (CFEqual(key, *vt.kVTDecompressionPropertyKey_ReducedResolutionDecode) && mhe_can_reduce(p->engine)) {
+        const bool half = mhe_reduced(p->engine);
+        const int width = half ? 1920 : 3840, height = half ? 1080 : 2160;
+        const void *keys[] = {*vt.kVTDecompressionResolutionKey_Width, *vt.kVTDecompressionResolutionKey_Height};
+        const void *values[] = {CFNumberCreate(allocator, kCFNumberIntType, &width), CFNumberCreate(allocator, kCFNumberIntType, &height)};
+        CFDictionaryRef d = values[0] && values[1] ? CFDictionaryCreate(allocator, keys, values, 2,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+        if (values[0]) CFRelease(values[0]);
+        if (values[1]) CFRelease(values[1]);
+        if (!d) return kVTAllocationFailedErr;
+        *(CFTypeRef *)out = d;
+        return noErr;
+    }
+    if (!CFEqual(key, *vt.kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) return kVTPropertyNotSupportedErr;
     *(CFTypeRef *)out = CFRetain(p->engine && mhe_in_software(p->engine) ? kCFBooleanFalse : kCFBooleanTrue);
     return noErr;
 }
 
 static OSStatus copy_supported(VTVideoDecoderRef object, CFDictionaryRef *out) {
-    (void)object;
-    const void *key = *vt.kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder;
+    const void *keys[] = {*vt.kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, *vt.kVTDecompressionPropertyKey_ReducedResolutionDecode, PANEL_CPU_KEY};
+    const void *access = *vt.kVTPropertyReadWriteStatusKey, *rw = *vt.kVTPropertyReadWriteStatus_ReadWrite;
     CFDictionaryRef none = CFDictionaryCreate(0, 0, 0, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    *out = CFDictionaryCreate(0, &key, (const void **)&none, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!none) return kVTAllocationFailedErr;
+    CFDictionaryRef description = mhe_can_reduce(self_of(object)->engine) ?
+        CFDictionaryCreate(0, &access, &rw, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+    const void *values[] = {none, description, description};
+    const CFIndex count = !description ? 1 : panel_available(self_of(object)) ? 3 : 2;
+    *out = CFDictionaryCreate(0, keys, values, count, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (description) CFRelease(description);
     CFRelease(none);
-    return noErr;
+    return *out ? noErr : kVTAllocationFailedErr;
 }
 
 static const CMBaseClass base __attribute__((aligned(8))) = {.version = kCMBaseObject_ClassVersion_1, .derivedStorageSize = sizeof(struct provider),
-    .invalidate = invalidate, .finalize = finalize, .copyProperty = copy_property};
+    .invalidate = invalidate, .finalize = finalize, .copyProperty = copy_property, .setProperty = set_property};
 // Version 2: VideoToolbox asks canAcceptFormatDescription only from there on.
 static const VTVideoDecoderClass codec __attribute__((aligned(8))) = {.version = kVTVideoDecoder_ClassVersion_2, .startSession = start, .decodeFrame = decode,
     .copySupportedPropertyDictionary = (VTVideoDecoderFunction_TBD)(void *)copy_supported,
@@ -332,13 +429,10 @@ static OSStatus software_factory(FourCharCode type, CFAllocatorRef allocator, VT
 }
 
 static void enter(FourCharCode type, CFStringRef name, bool hardware, int rating, void *make_one) {
-    CFNumberRef n = CFNumberCreate(0, kCFNumberIntType, &rating);
-    const void *keys[] = {CFSTR("CMClassImplementationID"), CFSTR("VTIsHardwareAccelerated"), CFSTR("VTRating")};
-    const void *values[] = {name, hardware ? kCFBooleanTrue : kCFBooleanFalse, n};
-    CFDictionaryRef d = CFDictionaryCreate(0, keys, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef d = mhp_decoder_info(type, name, hardware, rating);
+    if (!d) return;
     note(hardware ? "registered" : "registered without hardware", vt.registerDecoder(type, d, make_one));
     CFRelease(d);
-    CFRelease(n);
 }
 // VideoToolbox looks for PQ video in hev1 only under dvhe. With hvc1 it asks for
 // dvh1 first and then for hvc1, so that needs nothing.

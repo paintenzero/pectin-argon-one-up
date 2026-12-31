@@ -153,12 +153,14 @@ struct Bus : MmioRegion {
     }
 };
 
+struct Pipe;
 struct Request {
     Request *next;
     uint64_t length, actual;
     uint32_t timeout;
     bool in;
     uint8_t setup[8];
+    Pipe *enumeration;
     AppleUSBHostRequest *apple;
     IOMemoryDescriptor *memory;
     OneUpPad *pad;
@@ -190,6 +192,7 @@ struct Pipe {
     IOUSBHostPipe *apple;
     platform::UncachedDmaRegion memory;
     unsigned slot;
+    bool startup_hub;
     OneUpPad pad;
 };
 
@@ -210,12 +213,22 @@ struct State {
     AppleUSBHostPort *port;
     Route route[128]; // by device address
     Pipe *pipes;
+    Pipe *closing;
     platform::UncachedDmaRegion interrupt_page;
+    platform::UncachedDmaRegion control_page;
+    platform::UncachedDmaRegion stream_page;
     InterruptMemory interrupts;
+    ControlMemory controls;
+    IsochronousMemory streams;
+    StreamCounts counts[2];
+    uint32_t stream_open_errors;
+    uint32_t enumeration_errors, control_open_errors;
+    uint32_t suspended, resumed, powered, wakes;
     uint32_t interrupt_opens, interrupt_closes, interrupt_errors;
     Request *spare;
     IOReturn abort_status;
     bool port_pending;
+    bool prepare_hub;
 };
 constinit State g{};
 constinit Client client{};
@@ -248,6 +261,8 @@ void Client::load(Request &r, uint32_t offset, uint8_t *to, uint32_t length) noe
     else kpi_IOMemoryDescriptor_readBytes(r.memory, offset, to, length);
 }
 void Client::store(Request &r, uint32_t offset, const uint8_t *from, uint32_t length) noexcept {
+    if (g.prepare_hub && r.enumeration && !offset && oneup_hub(r.setup, from, length))
+        r.enumeration->startup_hub = true;
     if (r.pad && !offset && r.length == OneUpPad::input_size) {
         uint8_t mouse[OneUpPad::mouse_size];
         const auto us = g.bus.now();
@@ -294,6 +309,7 @@ void Client::transacted(Request &r, uint32_t index, Result result, uint32_t actu
     t.completed = actual;
     t.time = time;
     t.status = status_of(result);
+    g.counts[r.in].add(result, actual, !r.in && actual < t.requested);
     r.moved += actual;
     call<IOReturn>(r.apple, kpi::kSlotUsbReqUpdate);
 }
@@ -304,6 +320,18 @@ void release_memory(Request &r) noexcept {
     r.memory = nullptr;
 }
 void Client::finish(Request &r, Result result) noexcept {
+    if (r.enumeration && result != Result::done && result != Result::stalled) {
+        const auto &p = r.enumeration->core;
+        kpi_IORegistryEntry_setPropU64(g.controller, "EnumerationErrors", ++g.enumeration_errors, 32);
+        if (g.enumeration_errors <= 8) {
+            // Header fields only. No descriptor contents or input data.
+            const uint64_t details = uint64_t(p.where().address) << 56 | uint64_t(r.setup[1]) << 48 |
+                                     uint64_t(r.setup[3]) << 40 | (r.length & 255) << 32 | p.fault();
+            char key[] = "EnumerationFault0";
+            key[sizeof(key) - 2] += g.enumeration_errors;
+            kpi_IORegistryEntry_setPropU64(g.controller, key, details, 64);
+        }
+    }
     // Keep bus accounting in wire bytes. Only the recipient sees the shorter mouse report.
     if (r.relative && r.actual == OneUpPad::input_size) r.actual = OneUpPad::mouse_size;
     if (r.transactions)
@@ -319,8 +347,10 @@ void Client::finish(Request &r, Result result) noexcept {
     kpi_AppleUSBRequestCompleter_completeRequestChain(apple);
 }
 
+void reap() noexcept;
 // On the work loop: after an interrupt that asked for it, when the timer fires and after every call from Apple.
 void work() noexcept {
+    reap();
     const uint32_t milliseconds = core().work();
     if (milliseconds) kpi_IOTimerEventSource_setTimeoutMS(g.timer, milliseconds);
     else kpi_IOTimerEventSource_cancelTimeout(g.timer);
@@ -334,10 +364,12 @@ bool falling_asleep;
 IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
     const bool sleeps = type == power::will_sleep;
     if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
-    if (sleeps) apple_usb::ends_next_sleep(0, false);
     __atomic_store_n(&falling_asleep, sleeps, __ATOMIC_RELEASE);
-    if (type == power::will_wake && apple_usb::ended_sleep(port::interrupt))
+    if (!sleeps) apple_usb::ends_next_sleep(0, false);
+    if (type == power::will_wake && apple_usb::ended_sleep(port::interrupt)) {
+        kpi_IORegistryEntry_setPropU64(g.controller, "HostWakeCount", ++g.wakes, 32);
         klog("[pectin:usb-c] a device ended the sleep\n");
+    }
     return kIOReturnSuccess;
 }
 
@@ -350,7 +382,13 @@ bool interrupt_filter(OSObject *, IOFilterInterruptEventSource *source) noexcept
     return false;
 }
 void interrupt_action(OSObject *, IOFilterInterruptEventSource *, int) noexcept { work(); }
-void timer_action(OSObject *, IOTimerEventSource *) noexcept { work(); }
+void timer_action(OSObject *, IOTimerEventSource *) noexcept {
+    // On early wake a channel may have completed before its interrupt
+    // was routed back to a running CPU. Drain latched events as well.
+    if (core().interrupt() && __atomic_load_n(&falling_asleep, __ATOMIC_ACQUIRE) && core().waking())
+        apple_usb::ends_next_sleep(port::interrupt, true);
+    work();
+}
 
 // Pipes
 
@@ -391,6 +429,18 @@ Pipe *find(const IOUSBHostPipe *apple) noexcept {
 const uint8_t *descriptor(IOUSBHostPipe *pipe) noexcept { return kpi_IOUSBHostPipe_getEndpointDescriptor(pipe, 1); }
 
 Memory allocate_buffer(Pipe &p, const Target &t) noexcept {
+    if (g.stream_page.valid() && (p.slot = g.streams.take(t))) {
+        const auto &page = g.stream_page;
+        auto buffer = IsochronousMemory::slice({page.as<uint8_t>(), static_cast<uint32_t>(page.phys)}, p.slot);
+        mem_zero(buffer.bytes, t.memory_bytes());
+        return buffer;
+    }
+    if (g.control_page.valid() && (p.slot = g.controls.take(t))) {
+        const auto &page = g.control_page;
+        auto buffer = ControlMemory::slice({page.as<uint8_t>(), static_cast<uint32_t>(page.phys)}, p.slot);
+        mem_zero(buffer.bytes, ControlMemory::stride);
+        return buffer;
+    }
     if (g.interrupt_page.valid()) p.slot = g.interrupts.take(t);
     if (p.slot) {
         const auto &page = g.interrupt_page;
@@ -403,13 +453,35 @@ Memory allocate_buffer(Pipe &p, const Target &t) noexcept {
 }
 
 void release_buffer(Pipe &p) noexcept {
-    if (p.slot) g.interrupts.release(p.slot);
+    if (p.slot && p.core.where().type == Type::control) g.controls.release(p.slot);
+    else if (p.slot && p.core.where().type == Type::isochronous) g.streams.release(p.slot);
+    else if (p.slot) g.interrupts.release(p.slot);
     else p.memory.release();
+}
+
+// Keep both pooled and individually allocated buffers pinned while
+// hardware can still access them. At most one owner per stuck channel.
+void reap() noexcept {
+    for (auto **link = &g.closing; auto *p = *link;) {
+        if (!core().dma_idle(p->core)) {
+            link = &p->next;
+            continue;
+        }
+        *link = p->next;
+        release_buffer(*p);
+        kpi_IOFreeData(p, sizeof(Pipe));
+    }
 }
 
 // Startup diagnostics only, no report data. Report which part of opening the
 // endpoint failed even when the caller receives a generic IOKit error.
 IOReturn pipe_error(uint16_t address, const uint8_t *ep, IOReturn why, const char *stage) noexcept {
+    if (ep && (ep[3] & 3) == 1 && ++g.stream_open_errors <= 4)
+        klog("[pectin:usb-c] isochronous %u/%x: %s (%x)\n", address, ep[2], stage, why);
+    if (ep && (ep[3] & 3) == 0) {
+        kpi_IORegistryEntry_setPropU64(g.controller, "ControlOpenErrors", ++g.control_open_errors, 32);
+        if (g.control_open_errors <= 4) klog("[pectin:usb-c] open EP0 %u: %s (%x)\n", address, stage, why);
+    }
     if (ep && (ep[3] & 3) == 3) {
         kpi_IORegistryEntry_setPropU64(g.controller, "InterruptOpenErrors", ++g.interrupt_errors, 32);
         kpi_IORegistryEntry_setPropStr(g.controller, "InterruptOpenStage", stage);
@@ -430,6 +502,7 @@ uint64_t device_number(IOUSBHostDevice *device, const char *key) noexcept {
 }
 
 IOReturn open_pipe(const PipeArguments &a, uint32_t speed, uint16_t address, IOUSBHostPipe *&result) noexcept {
+    reap();
     result = nullptr;
     auto *apple = kpi_IOUSBHostPipe_withDescriptorsAndOwners(a.endpoint, a.configuration, g.controller, a.device,
                                                              a.interface, static_cast<uint8_t>(speed), address);
@@ -491,7 +564,21 @@ IOReturn create_pipe(void *, PipeArguments *a, IOUSBHostPipe *&result) noexcept 
 }
 // The pipe to address 0, where a device waits for its own address
 IOReturn create_address_pipe(void *, const void *endpoint, uint8_t speed, IOUSBHostPipe *&result) noexcept {
+    if (kpi_IOPMRootDomainGetWillShutdown()) {
+        result = nullptr;
+        return kNoPower;
+    }
     return open_pipe({endpoint, nullptr, nullptr, nullptr}, speed, 0, result);
+}
+// Publish one consistent snapshot only at a gated stop or close. The
+// callback above never allocates, logs or examines the media payload.
+void publish_counts(const Pipe &p) noexcept {
+    const auto &t = p.core.where();
+    if (t.type != Type::isochronous) return;
+    auto *data = reinterpret_cast<OSObject *>(kpi_OSData_withBytes(&g.counts[t.in], sizeof(StreamCounts)));
+    if (!data) return;
+    kpi_IORegistryEntry_setPropObj(g.controller, t.in ? "IsoInCounts" : "IsoOutCounts", data);
+    kpi_OSObject_release(data);
 }
 IOReturn close_pipe(AppleUSBHostController *self, IOUSBHostPipe *apple) noexcept {
     for (auto **link = &g.pipes; auto *p = *link; link = &p->next) {
@@ -499,11 +586,13 @@ IOReturn close_pipe(AppleUSBHostController *self, IOUSBHostPipe *apple) noexcept
         *link = p->next;
         g.abort_status = kIOReturnAborted;
         core().close(p->core);
+        publish_counts(*p);
         if (p->pad.enabled) oneup::cancel();
         if (p->core.where().type == Type::interrupt)
             kpi_IORegistryEntry_setPropU64(g.controller, "InterruptCloses", ++g.interrupt_closes, 32);
-        release_buffer(*p);
-        kpi_IOFreeData(p, sizeof(Pipe));
+        p->next = g.closing;
+        g.closing = p;
+        reap();
         break;
     }
     return kpi_AppleUSB20HostController_closePipeGated(self, apple);
@@ -535,9 +624,15 @@ IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
     if (p->core.where().type == dwc2::Type::control) {
         setup = call<const uint8_t *>(apple, kpi::kSlotUsbReqGetRequest);
         if (!setup) return kIOReturnBadArgument;
+        if (enumerating(setup) && kpi_IOPMRootDomainGetWillShutdown()) return kNoPower;
         const uint32_t wanted = setup[6] | setup[7] << 8;
         if (wanted > length) return kIOReturnBadArgument;
         length = wanted;
+        if (g.prepare_hub && p->startup_hub && !setup[0] && setup[1] == 9 && setup[2] && !wanted) {
+            g.prepare_hub = false;
+            const bool resumed = core().prepare_hub(p->core);
+            kpi_IORegistryEntry_setPropBool(g.controller, "OneUpHubStartupResume", resumed);
+        }
     }
     if (length && !memory) return kIOReturnBadArgument;
 
@@ -554,10 +649,12 @@ IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
     if (setup) {
         for (unsigned i = 0; i < 8; ++i) r->setup[i] = setup[i];
         r->in = setup[0] & 0x80;
+        if (enumerating(setup) && p->core.where().speed == Speed::high) r->enumeration = p;
     }
     IOReturn why = r->memory ? call<IOReturn>(r->memory, kpi::kSlotMdPrepare, uint32_t(0)) : kIOReturnSuccess;
     if (why) r->memory = nullptr;
     if (!why && timed) {
+        r->in = p->core.where().in;
         r->transactions = transactions;
         constexpr IOOptionBits read_only = 0x1000; // kIOMapReadOnly
         r->map = kpi_IOMemoryDescriptor_map(memory, p->core.where().in ? 0 : read_only);
@@ -573,9 +670,16 @@ IOReturn submit(void *, AppleUSBHostRequest *apple) noexcept {
                             : core().submit(p->core, *r) ? Result::done
                                                             : Result::no_response;
         if (result == Result::done) {
-            work();
+            // Return to the synchronous caller before completing its control
+            // request. The interrupt source drains it on the next gated turn.
+            if (setup) {
+                kpi_IOTimerEventSource_setTimeoutMS(g.timer, 1);
+                kpi_IOFilterInterruptEventSource_signalInterrupt(g.source);
+            }
+            else work();
             return kIOReturnSuccess;
         }
+        if (timed) g.counts[r->in].add(result, 0, false, length);
         why = status_of(result);
     }
     release_memory(*r);
@@ -590,6 +694,7 @@ IOReturn abort_pipe(void *, IOUSBHostPipe *apple, IOReturn status, IOService *ow
     core().abort(p->core, Result::aborted, [owner](const Request &r) {
         return !owner || call<IOService *>(r.apple, kpi::kSlotUsbReqGetClient) == owner;
     });
+    publish_counts(*p);
     if (p->pad.enabled) {
         p->pad.reset();
         oneup::cancel();
@@ -667,7 +772,7 @@ IOReturn raise_power(AppleUSBHostController *self, unsigned long state) noexcept
 }
 IOReturn lower_power(AppleUSBHostController *self, unsigned long state) noexcept {
     const IOReturn result = kpi_AppleUSB20HostController_lowerOnePowerStateTo(self, state);
-    if (!state) {
+    if (!result && !state) {
         core().stop();
         kpi_IOTimerEventSource_cancelTimeout(g.timer);
     }
@@ -710,17 +815,31 @@ IOReturn create_ports(AppleUSBHostController *self) noexcept {
 
 // PectinUSBHostPort: what AppleUSBHostPort leaves to the hardware
 
-IOReturn port_power(void *) noexcept { return kIOReturnSuccess; } // on as long as the controller is
+IOReturn port_power_off(void *) noexcept { return kIOReturnSuccess; } // on as long as the controller is
 IOReturn port_suspend(void *) noexcept {
     Gate gate;
     core().suspend();
+    kpi_IORegistryEntry_setPropU64(g.controller, "PortSuspendCount", ++g.suspended, 32);
     return kIOReturnSuccess;
 }
-IOReturn port_resume(void *) noexcept {
-    Gate gate;
+IOReturn resume_port() noexcept {
     const bool awake = core().resume();
     work();
     return awake ? kIOReturnSuccess : kNotResponding;
+}
+IOReturn port_power_on(void *) noexcept {
+    Gate gate;
+    // macOS can take the root port directly from off to on during a
+    // maintenance wake. The controller retained the suspended bus.
+    const auto state = core().port();
+    if (!state.connected || !state.enabled || !state.suspended) return kIOReturnSuccess;
+    kpi_IORegistryEntry_setPropU64(g.controller, "PortPowerResumeCount", ++g.powered, 32);
+    return resume_port();
+}
+IOReturn port_resume(void *) noexcept {
+    Gate gate;
+    kpi_IORegistryEntry_setPropU64(g.controller, "PortResumeCount", ++g.resumed, 32);
+    return resume_port();
 }
 IOReturn port_status(AppleUSBHostPort *self, uint32_t &status) noexcept {
     const auto port = core().port();
@@ -843,8 +962,8 @@ bool make_classes() noexcept {
     set_vslot(p, kpi::kSlotDtorD1, keep);
     set_vslot(p, kpi::kSlotDtorD0, keep);
     set_vslot(p, kpi::kSlotGetMetaClass, port_class);
-    set_vslot(p, kpi::kSlotUsbPortPowerOff, port_power);
-    set_vslot(p, kpi::kSlotUsbPortPowerOn, port_power);
+    set_vslot(p, kpi::kSlotUsbPortPowerOff, port_power_off);
+    set_vslot(p, kpi::kSlotUsbPortPowerOn, port_power_on);
     set_vslot(p, kpi::kSlotUsbPortSuspend, port_suspend);
     set_vslot(p, kpi::kSlotUsbPortResume, port_resume);
     set_vslot(p, kpi::kSlotUsbPortResetAndCreateDevice, port_reset);
@@ -862,6 +981,9 @@ const char *bring_up() noexcept {
     g.bus.guard = kpi_IOSimpleLockAlloc();
     if (!g.bus.guard) return "no memory";
     const auto hardware = probe(g.bus);
+    uint32_t revision = 0;
+    const bool module = mbox::get_board_rev(&revision) && cm5_host(revision);
+    g.prepare_hub = module;
     if (!hardware.usable) {
         klog("[pectin:usb-c] unexpected controller %08x\n", hardware.id);
         return "unknown controller";
@@ -899,6 +1021,18 @@ const char *bring_up() noexcept {
         !apple_usb::ends_sleep(port::interrupt))
         klog("[pectin:usb-c] devices can't end the sleep\n");
     const bool ready = g.interrupt_page.alloc(InterruptMemory::bytes, 4096, 0xffffffff);
+    const bool controls = g.control_page.alloc(ControlMemory::bytes, 4096, 0xffffffff);
+    if (module) {
+        kpi_IORegistryEntry_setPropStr(controller, "OneUpRelease", "v19-pair14");
+        // The CM5 host retains power in state 1. Let AppleUSBHostPort
+        // propagate suspend to the hub instead of tearing down every child.
+        kpi_IORegistryEntry_setPropBool(controller, "kUSBSleepSupported", true);
+    }
+    if (module && IsochronousMemory::needed(revision)) {
+        const bool streams = g.stream_page.alloc(IsochronousMemory::bytes, 4096, 0xffffffff);
+        kpi_IORegistryEntry_setPropU64(controller, "IsochronousBufferBytes", streams ? IsochronousMemory::bytes : 0, 32);
+    }
+    kpi_IORegistryEntry_setPropU64(controller, "ControlBufferSlots", controls ? ControlMemory::count : 0, 32);
     kpi_IORegistryEntry_setPropU64(controller, "InterruptBufferSlots", ready ? InterruptMemory::count : 0, 32);
     kpi_AppleUSBHostController_registerService(g.controller, 0);
     klog("[pectin:usb-c] DWC2 %08x as a host with %u channels\n", hardware.id, hardware.channels);

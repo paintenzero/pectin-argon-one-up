@@ -1542,6 +1542,13 @@ uint32_t restore_v3d_clock() noexcept {
     return hz;
 }
 
+uint32_t cached_board_rev() noexcept { return g.board_rev; }
+
+uint32_t firmware_temperature_millic() noexcept {
+    uint32_t value = 0;
+    return g.ready && query_u32(kTagGetTemperature, 0u, &value) ? value : 0u;
+}
+
 void query_telemetry(Telemetry &out) noexcept {
     mem_zero(&out, sizeof(out));
     out.board_rev = g.board_rev;

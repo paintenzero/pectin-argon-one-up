@@ -8,6 +8,16 @@
 // HDR10: 10 bits per color, the PQ curve and BT.2020 primaries.
 namespace pectin::display::hdr {
 
+// The Argon ONE UP bridge advertises HDR and a 1920x1200 BOE panel. On
+// this CM5 the HDR compatibility service also attracts SDR mirror copies
+// for the external HDMI output, which require an actual Apple scaler.
+constexpr bool oneup_panel(uint32_t revision, const char *vendor, uint16_t product,
+                           uint32_t width, uint32_t height) noexcept {
+    const uint32_t model = (revision >> 4) & 255u;
+    return (model == 0x18u || model == 0x1au) && product == 0x088bu && width == 1920u && height == 1200u &&
+           vendor[0] == 'B' && vendor[1] == 'O' && vendor[2] == 'E';
+}
+
 // What a display's CTA extensions say about it. Zero brightness codes are not given.
 struct Sink {
     bool pq, metadata, ten_bits, wide;

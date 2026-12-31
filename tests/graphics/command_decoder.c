@@ -615,6 +615,9 @@ mf_validate_submit(struct mf_device *dev, const struct mf_submit_cl *submit,
 
       struct V3D71_TILE_RENDERING_MODE_CFG_COMMON cc;
       V3D71_TILE_RENDERING_MODE_CFG_COMMON_unpack(vaddr(&v, submit->rcl_start, 1), &cc);
+      v.st->tile_width = 8u << cc.log2_tile_width;
+      v.st->tile_height = 8u << cc.log2_tile_height;
+      v.st->double_buffered = cc.double_buffer_in_non_ms_mode;
       if (bin_w && (cc.image_width_pixels != bin_w || cc.image_height_pixels != bin_h ||
                     cc.log2_tile_width != bin_lw || cc.log2_tile_height != bin_lh))
          ERR(&v, "binning (%ux%u, tile log2 %u/%u) and rendering (%ux%u, %u/%u) configs disagree",

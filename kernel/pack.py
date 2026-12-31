@@ -7,7 +7,7 @@ from pathlib import Path
 
 if os.environ.get("PECTIN_PROBES_DIR"): sys.path.insert(0, os.environ["PECTIN_PROBES_DIR"])
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from image import BootArguments, ImageLayout, align64, keep_panic_log
+from image import BootArguments, ImageLayout, align64, keep_panic_log, nvme_arguments
 from appledt import DeviceTree, Property
 from heat_sensor import add_heat_sensor
 from usb_bridge import add_usb_bridge
@@ -107,6 +107,8 @@ def main():
                     help="Opt-in: /chosen boot-uuid (what iBoot sets on a real Mac) = APFS volume group UUID "
                          "of the boot volume; XNU serves it as kern.bootuuid. Empty = not set.")
     args = ap.parse_args()
+    args.extra_args = nvme_arguments(args.extra_args, os.environ.get("PECTIN_NVME_QD"),
+                                    os.environ.get("PECTIN_NVME_HMB_MB"))
     if args.boot_uuid:
         import uuid as _uuid
         try:

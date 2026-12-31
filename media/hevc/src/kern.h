@@ -14,6 +14,7 @@ bool mhk_connect(struct mhk *k);            // false: no accelerator or not allo
 void mhk_disconnect(struct mhk *k);
 bool mhk_query(const struct mhk *k, struct mh_caps *caps);  // true only if a decode can be accepted
 bool mhk_create(const struct mhk *k, size_t bytes, bool map, struct mhk_buffer *b);     // map: for the CPU
+bool mhk_map_frame(const struct mhk *k, struct mhk_buffer *b); // existing frame, before the first decode
 void mhk_destroy(const struct mhk *k, struct mhk_buffer *b);
 bool mhk_sync(const struct mhk *k, const struct mhk_buffer *b); // clean and invalidate the CPU cache
 bool mhk_open(const struct mhk *k, const struct mh_open *open, uint32_t *session);
@@ -22,5 +23,6 @@ void mhk_close(const struct mhk *k, uint32_t session);
 enum mhk_result mhk_submit(const struct mhk *k, const struct mh_job *job, uint64_t *serial);
 // Waits until the picture is in the surface.
 enum mhk_result mhk_convert(const struct mhk *k, const struct mh_convert *convert);
+enum mhk_result mhk_convert_half(const struct mhk *k, const struct mh_convert *convert);
 enum mh_state mhk_wait(const struct mhk *k, uint32_t session, uint64_t serial, uint32_t timeout_us, uint32_t *took_us);
 #endif

@@ -23,6 +23,10 @@ The DWC2 drivers for the [device](drivers/usb/device/dwc2.hpp) and [host](driver
 
 The [ONE UP adapter](docs/oneup.md) uses the virtual HID approach and the embedded trackpad protocol documented by Alexandre Daoud, Kishor Prins and the [VoodooInput contributors](https://github.com/acidanthera/VoodooInput/tree/d897813718c2ef9ad143b6a86240fe52dcb1693e/VoodooInput/VoodooInputSimulator). The [Linux Magic Mouse driver](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-magicmouse.c) also documents report identifiers and contact fields. These are protocol references. Pectin builds its own implementation without either driver.
 
+## ONE UP battery
+
+The [ONE UP battery driver](docs/oneup-battery.md) uses [Argon’s pack specification](https://argon40.com/products/argon-one-up-cm5-laptop-shell-main), the [ONE UP Linux driver's register and wiring notes](https://github.com/JeffCurless/argon-oneup/blob/c36469276ed40a25550b5515e18129554668a16c/battery/oneUpPower.c) and the [Cellwise device ID documentation](https://github.com/rockchip-linux/kernel/blob/develop-6.1/drivers/power/supply/cw221x_battery.c) as hardware references. The macOS driver is independent and contains no Linux code or battery profile.
+
 ## HEVC
 
 - The decoder uses the [HM-16.22 reference tables](https://vcgit.hhi.fraunhofer.de/jct-vc/HM/-/blob/HM-16.22/source/Lib/TLibCommon/ContextTables.h). Those tables supply the [CABAC initialization values](media/hevc/lib/cabac.h), copyright 2010–2020 ITU/ISO/IEC, under the [HM BSD license](third_party/licenses/hm.txt). The [table generator](tools/hevc/contexts.py) checks the source header’s SHA-256 digest before generating the table.

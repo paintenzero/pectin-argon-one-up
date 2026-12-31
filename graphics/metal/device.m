@@ -11945,16 +11945,19 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         int nrects = rv_sd_take(sid, width, height, IOSurfaceGetSeed(source->_iosurface), fresh, rects);
         if (rv_off_word("stagedamage")) nrects = -1;
         int converted;
-        /* onepass: in the job that is still open, or (0) as its own job */
-        const bool fused = !fresh && plain && rv_gpu_onepass(source, stage, rects, nrects);
+        /* BGRA8 can store tiles straight to today's back buffer even if it is new.
+         * A fresh buffer always gets the whole image. Half-float conversion still
+         * needs the second target chosen when the batch began. */
+        const bool fused = plain && (bgra || !fresh) && rv_gpu_onepass(source, stage, rects, nrects);
         mfcs_perf_scanout(acquireTime, direct ? directIndex : -1, fresh, nrects < 0, fused,
                           lastSource == sid, otherSlot, lost, remapped);
         lastSource = sid;
         if (fused) {
             converted = 1;
-        } else if (mfws_submit(), nrects >= 0) {
-            converted = (plain && rv_gpu_copy_tiles(source, stage, rects, nrects)) ||
-                        rv_gpu_copy_rects(source, stage, rects, nrects);
+        } else if (mfws_submit(), plain && bgra && rv_gpu_copy_tiles(source, stage, rects, nrects)) {
+            converted = 1;
+        } else if (nrects >= 0) {
+            converted = rv_gpu_copy_rects(source, stage, rects, nrects);
         } else {
             const float rect[4] = {0, 0, (float)(width - 1), (float)(height - 1)};
             (void)rv_gpu_clear(stage, 0.0f, 0.0f, 0.0f, 1.0f);
@@ -11965,7 +11968,7 @@ static void pectin_stage_dual_scanout(PectinV3DDevice *device, PectinV3DTexture 
         if (converted) {
             const uint64_t seq = direct && mayOverlap && !rv_off_word("overlap") && rv_overlap_queue() ? mfws_submit_nowait() : 0;
             if (!seq) mfws_flush();
-            if (plain) rv_gpu_onepass_pair(source, stage);
+            if (plain && !bgra) rv_gpu_onepass_pair(source, stage);
             if (direct) {
                 const kern_return_t rc = rv_direct_call(1, sid, (uint64_t)directIndex, seq, which, NULL);
                 if (seq && rc != KERN_SUCCESS) mfws_flush();

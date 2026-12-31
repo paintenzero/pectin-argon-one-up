@@ -5,7 +5,7 @@
 
 <p align="center"><b>macOS on a Raspberry Pi.</b><br>The Mac desktop you know, on a computer that fits in your hand.</p>
 
-> **Argon ONE UP fork** · This fork of [Cosmo/pectin](https://github.com/Cosmo/pectin) adds the CM5 laptop’s built-in keyboard and native macOS trackpad support. Tap to click, physical drag, two-finger scrolling, pinch zoom and Mission Control worked on the test laptop. See the [ONE UP guide](docs/oneup.md) for setup, tests and limitations.
+> **Argon ONE UP** · This experimental branch of [Cosmo/pectin](https://github.com/Cosmo/pectin) includes native keyboard and trackpad support, a battery driver, USB camera and audio fixes, external-display and sleep changes, and graphics optimizations. See the [ONE UP guide](docs/oneup.md) for setup, tests and limitations. Keep each kernel with its matching graphics bundle.
 
 <p align="center">
   <a href="#getting-started">Get started</a> ·

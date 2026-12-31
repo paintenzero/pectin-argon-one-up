@@ -1,5 +1,13 @@
 # Displays
 
+## Argon ONE UP and an external screen
+
+With the BOE `088b` 1920 × 1200 panel on a CM5, use **System Settings → Displays** to extend or mirror the desktop. Both configurations worked with a 1920 × 1080 HDMI receiver on 26B131.
+
+The internal panel advertises HDR. Publishing the compatibility service that enables the HDR control also makes QuartzCore attempt mirror copies through an Apple scaler that the CM5 lacks. WindowServer then aborts when it opens IOSurfaceAccelerator. Pectin checks both boot displays before publishing the service and leaves it out for this panel. Mirror copies use the GPU. The HDR control may be unavailable across both outputs for that session.
+
+See the [desktop and video tests](oneup-performance.md) for a way to check both outputs without capturing the screen.
+
 ## Underscan
 
 Some TVs cut off the edges of an HDMI picture. If macOS expects this from your TV, **System Settings → Displays** shows an **Underscan** slider that shrinks the desktop until the menu bar and the Dock are visible. macOS remembers the setting for each display. The HDMI signal stays the same and the display hardware does the scaling.

@@ -586,6 +586,7 @@ struct mf_job {
    bool tile_cover;
    uint32_t cover_draws;
    uint32_t cover_touch[8], cover_full[8];
+   uint32_t cover_drawn[8];  /* cover_touch before the final scanout copy expands the region */
    /* general pass (mf_job_begin_targets): up to MF_MAX_RTS targets of any
     * supported format, each with its own load/store/clear */
    bool general;
@@ -622,6 +623,8 @@ bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_sur
 /* After the last draw: store RT0 to 'copy' too, which has the same format and size. 'copy' receives the
  * tiles the draws touch and those in 'rects'. False: not possible for this job, nothing has changed. */
 bool mf_job_copy(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
+/* After the last draw and a full scanout copy. The pool must still belong to this unsubmitted job. */
+void mf_job_short_scanout(struct mf_job *job, struct mf_job_pool *pool);
 /* The same for a job without draws that loads RT0. It leaves RT0 as it is and writes only the copy. */
 bool mf_job_copy_only(struct mf_job *job, const struct mf_surface *copy, const struct mf_rect *rects, uint32_t n);
 /* Runs the draws of 'part' after those of 'job', which renders to the same surface. 'part' is a general job that
@@ -924,6 +927,8 @@ void mf_clif_dump(struct mf_device *dev, const struct mf_submit_cl *submit,
  * from Mesa's emitters and returns the number of problems found. */
 struct mf_cl_stats {
    uint32_t bcl_packets, rcl_packets, gtl_packets;
+   uint32_t tile_width, tile_height;
+   bool double_buffered;
    uint32_t draws, supertiles, shader_records, gs_records;
    uint64_t called;   /* bit n: draw n comes from a list the binning list calls */
    uint32_t errors;

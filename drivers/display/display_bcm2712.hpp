@@ -60,6 +60,28 @@ struct PresentationStats {
 struct ScanoutStats {
     uint64_t armed, confirmed, uncertain;
     PresentationStats presentation;
+    uint64_t film_armed, film_confirmed;
+
+    // A client may submit its next picture before it polls the previous
+    // ticket. Match the hardware's live list to a submission, not a poll.
+    // Cursor changes can name the same picture in more than one list.
+    uint64_t film_lists[3], last_film;
+
+    void film_list(unsigned list, bool showing) noexcept {
+        if (list < 3) film_lists[list] = showing ? film_armed : 0;
+    }
+
+    void observe_film(unsigned list) noexcept {
+        if (list >= 3 || film_lists[list] <= last_film) return;
+        last_film = film_lists[list];
+        ++film_confirmed;
+    }
+
+    void clear_film_lists() noexcept {
+        for (auto &id : film_lists) id = 0;
+    }
+
+    static bool wait_for_film(bool active, bool visible) noexcept { return active && !visible; }
 
     // One outstanding flip at most. Cursor-only list changes and
     // resets with no outstanding flip must not advance any counter.

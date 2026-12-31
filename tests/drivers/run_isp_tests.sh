@@ -6,11 +6,17 @@ objects="${1:?missing kernel object directory}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 flags="-Wall -Wextra -Werror -g -fsanitize=address,undefined"
+xcrun clang++ -std=c++20 $flags -O2 -I"$here/isp_irq" -I"$root/drivers/video" \
+    "$here/isp_irq_test.cpp" -o "$work/irq"
 xcrun clang++ -std=c++20 $flags -O2 -I"$root/drivers/video" \
     "$here/isp_tiles_test.cpp" "$root/drivers/video/isp_tiles.cpp" -o "$work/tiles"
+xcrun clang++ -std=c++20 $flags -O2 -I"$here/isp_irq" -I"$root/drivers/video" \
+    "$here/isp_half_test.cpp" "$root/drivers/video/isp_tiles.cpp" -o "$work/half"
 xcrun clang $flags -std=c11 -O1 -c "$root/drivers/video/hevc_layout.c" -o "$work/layout.o"
 xcrun clang++ -std=c++20 $flags -O1 -I"$root/drivers/video" -I"$root/drivers/gpu" -I"$root/kernel/runtime" \
     -I"$root/platform/bcm2712" -I"$objects" "$here/hevc_convert_test.cpp" "$root/drivers/video/hevc_service.cpp" \
     "$root/drivers/video/isp_tiles.cpp" "$work/layout.o" -o "$work/convert"
+"$work/irq"
 "$work/tiles"
+"$work/half"
 "$work/convert"

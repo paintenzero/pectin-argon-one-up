@@ -18,7 +18,7 @@ struct Object {
     std::map<std::string, std::string> entries;
 };
 int objects;
-bool attached, registered;
+bool attached, registered, signaled;
 char nub, source; // only their addresses count
 std::map<std::string, std::string> properties;
 supply::Supply current;
@@ -30,6 +30,10 @@ template<class T> T *object(std::string text) {
 } // namespace
 
 const supply::Supply &bootdev::power_supply() noexcept { return current; }
+void supply::adapter_ready(IOService *entry) noexcept {
+    assert(!signaled && entry == (registered ? reinterpret_cast<IOService *>(&source) : nullptr));
+    signaled = true;
+}
 
 extern "C" {
 IORegistryEntry *kpi_IOBSDRegistryEntryForDeviceTree(const char *path) {
@@ -75,32 +79,28 @@ bool kpi_IOService_attach(IOService *, IOService *provider) {
 void kpi_IOService_registerService(IOService *, uint32_t) { registered = true; }
 }
 
-// Each pair of arguments is a tree and the expected properties, "none" if there should be no power source.
+// Each run gets one tree and the expected properties, "none" if there should be no power source.
 int main(int argc, char **argv) {
-    assert(argc > 2 && argc % 2);
-    for (int i = 1; i < argc; i += 2) {
-        auto *f = fopen(argv[i], "rb");
-        assert(f);
-        std::vector<uint8_t> bytes(1 << 20);
-        const auto size = static_cast<uint32_t>(fread(bytes.data(), 1, bytes.size(), f));
-        fclose(f);
-        current = supply::read({bytes.data(), size});
-        properties.clear();
-        attached = registered = false;
-        supply::publish();
-        assert(!objects && attached == registered);
-        std::string got = registered ? "" : "none";
-        if (registered) {
-            assert(properties["BatteryInstalled"] == "no" && properties["ExternalConnected"] == "yes");
-            for (const auto *key : {"Current", "AdapterVoltage", "Watts", "FamilyCode", "Manufacturer", "Name"})
-                got += (got.empty() ? "" : "|") + (properties.count(key) ? properties[key] : "-");
-            assert(properties.count("Pi5PowerDataObjects") == (current.objects.size != 0));
-            for (const auto *key : {"Description", "IsCharging", "AdapterID"}) assert(!properties.count(key));
-        }
-        if (got != argv[i + 1]) {
-            fprintf(stderr, "%s: got %s, expected %s\n", argv[i], got.c_str(), argv[i + 1]);
-            return 1;
-        }
+    assert(argc == 3);
+    auto *f = fopen(argv[1], "rb");
+    assert(f);
+    std::vector<uint8_t> bytes(1 << 20);
+    const auto size = static_cast<uint32_t>(fread(bytes.data(), 1, bytes.size(), f));
+    fclose(f);
+    current = supply::read({bytes.data(), size});
+    supply::publish();
+    supply::publish(); // a repeated successful root selection must not publish twice
+    assert(signaled && !objects && attached == registered);
+    std::string got = registered ? "" : "none";
+    if (registered) {
+        assert(properties["BatteryInstalled"] == "no" && properties["ExternalConnected"] == "yes");
+        for (const auto *key : {"Current", "AdapterVoltage", "Watts", "FamilyCode", "Manufacturer", "Name"})
+            got += (got.empty() ? "" : "|") + (properties.count(key) ? properties[key] : "-");
+        assert(properties.count("Pi5PowerDataObjects") == (current.objects.size != 0));
+        for (const auto *key : {"Description", "IsCharging", "AdapterID"}) assert(!properties.count(key));
     }
-    puts("PASS power supply: only what the supply and the bootloader report");
+    if (got != argv[2]) {
+        fprintf(stderr, "%s: got %s, expected %s\n", argv[1], got.c_str(), argv[2]);
+        return 1;
+    }
 }

@@ -176,6 +176,18 @@ IOReturn shiftOverPins(void *client, const RP1Request &r, RP1Reply &out) {
     return kIOReturnSuccess;
 }
 
+// Caller holds board->lock across both the register selection and repeated start.
+i2c::Result i2c1_locked(unsigned address, const uint8_t *write, unsigned writeCount,
+                        uint8_t *read, unsigned readCount) {
+    auto &b=*board;
+    auto wait=[&b](uint32_t mask, uint64_t remUs){
+        if (b.irq.enabled & bit(kI2cVector))
+            waitBusIrq(b.wire, i2c::kDwIcIntrMask, i2c::kDwIcRawIntrStat, b.i2cIrq, mask, remUs);
+    };
+    return i2c::transfer(b.wire,now_usec,b.config.busClock,b.config.i2cHz,address,
+                         write,writeCount,read,readCount,wait);
+}
+
 IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out) {
     auto &b=*board;
     auto &c=b.config;
@@ -206,12 +218,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
     }
     if (op==RP1I2CTransfer) {
         if (!c.i2cHz) return kIOReturnOffline;
-        auto wait=[&b](uint32_t mask, uint64_t remUs){
-            if (b.irq.enabled & bit(kI2cVector))
-                waitBusIrq(b.wire, i2c::kDwIcIntrMask, i2c::kDwIcRawIntrStat, b.i2cIrq, mask, remUs);
-        };
-        auto result=i2c::transfer(b.wire,now_usec,c.busClock,c.i2cHz,n,r.bytes,r.writeCount,
-                                  out.bytes,r.readCount,wait);
+        auto result=i2c1_locked(n,r.bytes,r.writeCount,out.bytes,r.readCount);
         return report(result,r.readCount,c.i2cHz,out);
     }
     if (op==RP1I2CPins) return transferOverPins(client,r,out);
@@ -514,6 +521,15 @@ void publishControllers(Controller &b) {
     }
 }
 } // namespace
+
+bool read_i2c1(uint8_t address, uint8_t reg, uint8_t *bytes, unsigned count) noexcept {
+    if (!board || !board->lock || !board->i2c.node || !bytes || !count || count > RP1MaxBytes ||
+        address < 8 || address > 0x77) return false;
+    platform::ScopedIoLock guard(board->lock);
+    const auto hz=board->config.i2cHz;
+    return (hz==100000 || hz==400000) && !kpi_IOPMRootDomainGetWillShutdown() &&
+           i2c1_locked(address,&reg,1,bytes,count)==i2c::Result::success;
+}
 
 void start() noexcept {
     const auto &plan=bootdev::ports();

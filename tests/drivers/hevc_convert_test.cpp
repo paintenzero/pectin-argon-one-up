@@ -56,8 +56,12 @@ uint8_t *at(uint64_t address) {         // of tables, by the hardware
     return i->second->cpu+(address-i->first);
 }
 struct Surface : Object {
+    std::atomic<int> uses{0};
     Descriptor *memory;
     std::atomic<bool> cleaned{false}, written{false};
+    uint32_t w=1920,h=1080,fmt=0x78343230,planes=2;
+    uint32_t stride[2]={3840,3840};
+    uint64_t offsets[2]={0,4147200};
     explicit Surface(size_t n) : memory(new Descriptor(n)) {}
     ~Surface() override { delete memory; }
 };
@@ -139,9 +143,24 @@ IOMemoryMap *kpi_IOMemoryDescriptor_map(IOMemoryDescriptor *d,IOOptionBits) {
     return reinterpret_cast<IOMemoryMap *>(m);
 }
 uintptr_t kpi_IOMemoryMap_getVirtualAddress(IOMemoryMap *m) { return uintptr_t(reinterpret_cast<Mapping *>(m)->of->cpu); }
+void kpi_IOSurface_increment_use_count(IOSurface *s) {
+    auto &dst=*reinterpret_cast<Surface *>(s);
+    CHECK(dst.references>1 && dst.memory->wired);
+    ++dst.uses;
+}
+void kpi_IOSurface_decrement_use_count(IOSurface *s) {
+    auto &dst=*reinterpret_cast<Surface *>(s);
+    CHECK(dst.references>1 && --dst.uses>=0);
+}
 IOMemoryDescriptor *kpi_IOSurface_getMemoryDescriptor(const IOSurface *s) {
     return reinterpret_cast<IOMemoryDescriptor *>(reinterpret_cast<const Surface *>(s)->memory);
 }
+uint32_t kpi_IOSurface_getWidth(const IOSurface *s) {return reinterpret_cast<const Surface *>(s)->w;}
+uint32_t kpi_IOSurface_getHeight(const IOSurface *s) {return reinterpret_cast<const Surface *>(s)->h;}
+uint32_t kpi_IOSurface_getPixelFormat(const IOSurface *s) {return reinterpret_cast<const Surface *>(s)->fmt;}
+uint32_t kpi_IOSurface_getPlaneCount(const IOSurface *s) {return reinterpret_cast<const Surface *>(s)->planes;}
+uint64_t kpi_IOSurface_getPlaneOffset(const IOSurface *s,uint32_t k) {CHECK(k<2); return reinterpret_cast<const Surface *>(s)->offsets[k];}
+uint32_t kpi_IOSurface_getPlaneBytesPerRow(const IOSurface *s,uint32_t k) {CHECK(k<2); return reinterpret_cast<const Surface *>(s)->stride[k];}
 void kpi_OSObject_release(const OSObject *o) {
     auto *x=const_cast<Object *>(reinterpret_cast<const Object *>(o));
     const int left=--x->references;
@@ -181,7 +200,7 @@ bool usable() noexcept { return !dead; }
 bool suitable() noexcept { return true; }
 bool healthy() noexcept { return true; }
 bool start() noexcept { return !dead; }
-uint32_t reason() noexcept { return 0; }
+uint32_t reason() noexcept { return dead ? 1u : 0u; }
 namespace { std::atomic<Space *> current{nullptr}; }
 void enter(Space &s,std::atomic<Space *> &mine,std::atomic<Space *> &other) {
     Space *none=nullptr;
@@ -213,9 +232,16 @@ Ran convert(Space &s,const isp::Job &j,uint32_t &us) noexcept {
     (void)where(s,j.tiles+j.count*sizeof(isp::Tile)-1,false);
     Surface *to=nullptr;
     for (auto *x:surface) if (x->memory->physical==base) to=x;
-    CHECK(to && to->memory->wired>0 && to->cleaned.exchange(false));
+    CHECK(to && to->uses>0 && to->memory->wired>0 && to->cleaned.exchange(false));
     for (int k=0;k<2;++k) for (uint32_t y=0;y<p.shown_height>>k;++y)
         CHECK(where(s,j.output[k]+y*p.stride[k],true)==base+(j.output[k]-j.output[0])+luma%16384+y*p.stride[k]);
+    if (p.half) {
+        CHECK(p.shown_width==1920u && p.shown_height==1080u && j.count==7);
+        CHECK(luma==base+to->offsets[0]);
+        const uint64_t final=j.output[1]+p.stride[1]*540u-1;
+        CHECK(where(s,final,true)==base+to->offsets[1]+p.stride[1]*540u-1);
+        CHECK(!entry(s,(final+leaf)/leaf*leaf));
+    }
     if (steady) order.push_back(to);
     while (hold) nap(50);
     nap(200);
@@ -261,20 +287,20 @@ Reply call(uintptr_t owner,uint32_t selector,std::vector<uint64_t> in,const void
 mh_convert request(uint64_t session,uint32_t frame,uint32_t id) {
     return {MH_VERSION,uint32_t(session),frame,id,0,0,width,height,{0,8192},{128,128}};
 }
-Reply decode(uintptr_t owner,uint64_t session,uint32_t slot,uint32_t frame) {
+Reply decode(uintptr_t owner,uint64_t session,uint32_t slot,uint32_t frame,bool deep=false) {
     struct __attribute__((packed)) { mh_job j; uint64_t fifo[2]; } m{};
     m.j.version=MH_VERSION;
     m.j.session=uint32_t(session);
     m.j.bitstream=slot;
     m.j.bitstream_bytes=64;
     m.j.fifo_entries=2;
-    m.j.config2=0x88u|4u<<10|2u<<16;
+    m.j.config2=(deep ? 0x3aau : 0x88u)|4u<<10|2u<<16;
     m.j.frame=uint8_t(frame);
     m.j.log2_ctb=4;
     return call(owner,MH_SEL_SUBMIT,{},&m,sizeof(m),1);
 }
-uint64_t open(uintptr_t owner) {
-    mh_open o{MH_VERSION,width,height,8,6,2,{},{}};
+uint64_t open(uintptr_t owner,bool large=false) {
+    mh_open o{MH_VERSION,large ? 3840u : width,large ? 2160u : height,large ? 10u : 8u,6,2,{},{}};
     for (uint32_t i=0;i<6;++i) o.frame_bo[i]=i+1;
     for (uint32_t i=0;i<2;++i) o.bitstream_bo[i]=i+10;
     const auto y=call(owner,MH_SEL_OPEN,{},&o,sizeof(o),1);
@@ -368,6 +394,75 @@ struct Call {
     }) {}
     IOReturn end() { thread.join(); return r; }
 };
+void half_test() {
+    IOExternalMethodArguments q{};
+    mh_caps caps{};
+    q.structureOutput=&caps;
+    q.structureOutputSize=sizeof(caps);
+    CHECK(service::call(7,&decoding,MH_SEL_QUERY,q)==kIOReturnSuccess);
+    CHECK(caps.available && caps.version==3 && (caps.features&MH_CAP_HALF_4K10));
+    steady=true;
+    delete surface[0];
+    surface[0]=new Surface(8u<<20);
+    const auto id=open(7,true);
+    const auto s=decode(7,id,0,0,true);
+    CHECK(s.r==kIOReturnSuccess);
+    until([&] { return call(7,MH_SEL_WAIT,{id,s.v[0],0},nullptr,0,2).v[0]==MH_DONE; });
+    const auto c=mh_convert{MH_VERSION,uint32_t(id),0,1,0,0,3840,2160,{0,4147200},{3840,3840}};
+    auto issue=[&](const mh_convert &a,uint32_t sel=MH_SEL_CONVERT_HALF) {
+        auto r=call(7,sel,{},&a,sizeof(a),1);
+        CHECK(!surface[0]->uses && !surface[0]->memory->wired && !surface[0]->written && surface[0]->references==1);
+        return r.r;
+    };
+    CHECK(issue(c)==kIOReturnSuccess);
+    CHECK(issue(c,MH_SEL_CONVERT)==kIOReturnBadArgument);
+    auto reject=[&](auto change) {
+        auto other=c;
+        change(other);
+        CHECK(issue(other)==kIOReturnBadArgument);
+    };
+    reject([](auto &v) {v.x=2;});
+    reject([](auto &v) {v.y=2;});
+    reject([](auto &v) {v.offset[0]=16;});
+    reject([](auto &v) {v.offset[1]-=64;});
+    reject([](auto &v) {v.offset[1]+=64;});
+    reject([](auto &v) {v.stride[0]=3839;});
+    reject([](auto &v) {v.stride[1]=3904;});
+    reject([](auto &v) {v.width=1920;v.height=1080;});
+    auto &dst=*surface[0];
+    for (auto *change : {&dst.w,&dst.h,&dst.fmt,&dst.planes,&dst.stride[0],&dst.stride[1]}) {
+        ++*change;
+        CHECK(issue(c)==kIOReturnBadArgument);
+        --*change;
+    }
+    for (auto &offset:dst.offsets) {
+        offset+=64;
+        CHECK(issue(c)==kIOReturnBadArgument);
+        offset-=64;
+    }
+    auto more=c;
+    more.offset[1]=dst.offsets[1]=4096*1080;
+    more.stride[0]=dst.stride[0]=4096;
+    more.stride[1]=dst.stride[1]=3968;
+    CHECK(issue(more)==kIOReturnSuccess);
+    auto cv=c;
+    cv.offset[0]=dst.offsets[0]=512;
+    cv.offset[1]=dst.offsets[1]=4147712;
+    dst.stride[0]=dst.stride[1]=3840;
+    CHECK(issue(cv)==kIOReturnSuccess);
+    CHECK(issue(c)==kIOReturnBadArgument);
+    cv.offset[1]=dst.offsets[1]=4147648; // overlaps the last luma row
+    CHECK(issue(cv)==kIOReturnBadArgument);
+    cv.offset[0]=dst.offsets[0]=64; // unrecognised header
+    CHECK(issue(cv)==kIOReturnBadArgument);
+    CHECK(order.size()==3);
+    service::close_owner(7);
+    order.clear();
+    delete surface[0];
+    surface[0]=new Surface(surface_bytes);
+    steady=false;
+    std::puts("PASS explicit Main 10 half-size layout, owner, retained surfaces and post-frame release");
+}
 void step_by_step() {
     steady=true;
     const int idle=1;                   // the worker of the service, waiting for jobs
@@ -385,6 +480,7 @@ void step_by_step() {
         until([&] { return asleep==idle+1; });
         // Its surface is wired and clean, but the hardware cannot see it yet.
         CHECK(surface[1]->memory->wired==1 && surface[1]->cleaned && !surface[1]->written);
+        CHECK(surface[0]->uses==1 && surface[1]->uses==1);
         CHECK(order.size()==1 && !one.done && !two.done);
         const auto c=request(film,2,3);
         CHECK(call(11,MH_SEL_CONVERT,{},&c,sizeof(c),1).r==kIOReturnBusy);
@@ -410,6 +506,7 @@ void step_by_step() {
             CHECK(two.end()==kIOReturnNotOpen);
             nap(5000);
             CHECK(!gone && !one.done && surface[0]->memory->wired==1 && !surface[1]->memory->wired);
+            CHECK(surface[0]->uses==1 && !surface[1]->uses);
             surface[1]->cleaned=false;
             hold=false;
             CHECK(!one.end());
@@ -418,7 +515,7 @@ void step_by_step() {
         }
         service::close_owner(11);
         service::close_owner(12);
-        for (auto *s:surface) CHECK(s->references==1 && !s->memory->wired && !s->written);
+        for (auto *s:surface) CHECK(s->references==1 && !s->uses && !s->memory->wired && !s->written);
     }
     steady=false;
     std::puts("PASS one film gets a picture ready while the camera processor has the one before, in order, and closes in between");
@@ -428,13 +525,14 @@ int main() {
     alarm(60);         // a program that waits forever
     for (auto &s:surface) s=new Surface(surface_bytes);
     CHECK(service::init());
+    half_test();
     std::atomic<bool> stop{false};
     std::thread always([&] { greedy(4,stop); });
     everybody(15);
     stop=true;
     always.join();
     CHECK(converted>300 && together>100);
-    for (auto *s:surface) CHECK(s->references==1 && !s->memory->wired && !s->written);
+    for (auto *s:surface) CHECK(s->references==1 && !s->uses && !s->memory->wired && !s->written);
     CHECK(!engine::current);
     std::printf("PASS %u conversions, %u starts beside the other unit, at most %u starts during one call\n",
                 converted.load(),together.load(),most.load());
@@ -444,8 +542,11 @@ int main() {
     everybody(1000);
     CHECK(dead);
     int kept=0;
-    for (auto *s:surface) kept+=s->references-1;
-    CHECK(kept>=1);     // the hardware may still write to it
+    for (auto *s:surface) {
+        CHECK(s->uses==s->references-1 && s->uses==s->memory->wired);
+        kept+=s->uses;
+    }
+    CHECK(kept==1);     // only the surface actually issued to the hardware
     std::puts("PASS after a failure of the camera processor every call returns and its surface is never freed");
     std::fflush(stdout);
     std::_Exit(0);      // the worker of the service never ends

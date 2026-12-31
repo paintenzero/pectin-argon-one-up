@@ -35,6 +35,7 @@ struct ActiveHost {
     MmioRegion mmio;
     uint32_t usbsts;
     unsigned interrupters;
+    unsigned wakes, early;
     bool online;
 };
 constinit ActiveHost hosts[kFunctions]{};
@@ -75,12 +76,23 @@ IOReturn system_power(void *, void *, uint32_t type, IOService *, void *, unsign
     const bool sleeps = type == power::will_sleep;
     if (!sleeps && type != power::will_not_sleep && type != power::will_wake) return kIOReturnSuccess;
     __atomic_store_n(&falling_asleep, false, __ATOMIC_RELEASE);
-    if (sleeps) ends_next_sleep(0, false);
+    // Both USB controllers share one early-wake latch. Never erase an
+    // event caught by the other controller during this sleep transition.
+    if (!sleeps) ends_next_sleep(0, false);
     for (unsigned i = 0; i < kFunctions; ++i) {
         if (!hosts[i].online) continue;
         xhci::host::report_wraps(hosts[i].mmio, hosts[i].usbsts - 4u, !sleeps);
-        if (type == power::will_wake && ended_sleep(kControllers[i].intid()))
-            klog("[pectin:apple-usb] xHCI%u ended the sleep\n", i);
+        if (type == power::will_wake) {
+            if (ended_sleep(kControllers[i].intid())) {
+                ++hosts[i].wakes;
+                klog("[pectin:apple-usb] xHCI%u ended the sleep\n", i);
+            }
+            if (auto *resources = kpi_IOService_getResourceService()) {
+                const auto early = __atomic_load_n(&hosts[i].early, __ATOMIC_RELAXED);
+                kpi_IORegistryEntry_setPropU64(resources, i ? "XHCI1WakeCount" : "XHCI0WakeCount", hosts[i].wakes, 32);
+                kpi_IORegistryEntry_setPropU64(resources, i ? "XHCI1EarlyCount" : "XHCI0EarlyCount", early, 32);
+            }
+        }
     }
     __atomic_store_n(&falling_asleep, sleeps, __ATOMIC_RELEASE);
     return kIOReturnSuccess;
@@ -199,8 +211,10 @@ extern "C" void pectin_apple_usb_transfer(const void *endpoint, const uint32_t *
     const auto *context = static_cast<const uint32_t *>(fields[7]);
     if (!context || !xhci::host::device_report(context, event)) return;
     for (unsigned i = 0; i < kFunctions; ++i)
-        if (__atomic_load_n(&hosts[i].owner, __ATOMIC_ACQUIRE) == controller)
+        if (__atomic_load_n(&hosts[i].owner, __ATOMIC_ACQUIRE) == controller) {
+            __atomic_add_fetch(&hosts[i].early, 1u, __ATOMIC_RELAXED);
             ends_next_sleep(kControllers[i].intid(), true);
+        }
 }
 
 __asm__(".pushsection .text.apple_usb_hooks,\"ax\"\n"

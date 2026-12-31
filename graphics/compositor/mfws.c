@@ -70,6 +70,7 @@ struct upload_ent {
 
 struct batch {
    bool active;
+   uint8_t short_tile_limit;   /* maximum draw count for a full, two-store pass */
    struct mfws_surface dst;
    struct mf_bo dst_bo;
    struct mf_surface surf;
@@ -431,7 +432,10 @@ ubo_load(nir_builder *b, unsigned ncomp, unsigned index, nir_def *off)
 /* Per-draw parameter block (UBO 1, PARAM_STRIDE bytes per draw).
  * Texture t's memory is UBO 2+t. */
 struct tex_params {
-   float sx, sy, fw, fh;
+   union {
+      struct { float sx, sy, fw, fh; };
+      struct mfws_bgra_copy direct;
+   };
    int32_t w, h, pitch;
    int32_t last2;             /* 2-plane Y'CbCr: the row offset of the last two words that hold luma */
 };
@@ -503,8 +507,10 @@ enum { SB_HW = 0, SB_REPLACE, SB_SOVER, SB_STATE, SB_PLUSD, SB_VCM, SB_CDG, SB_S
 #define KEY_F16(k) ((unsigned)(((k) >> 40) & 1u))
 #define KEY_XR2P(k) ((unsigned)(((k) >> 41) & 1u))
 #define KEY_XR1P(k) ((unsigned)(((k) >> 42) & 1u))
+#define KEY_BGRA_COPY(k) ((unsigned)(((k) >> 43) & 1u))
 /* unbounded-range RGBA16F target (QuartzCore "Xhfcu"): no [0, 1] clamp of the destination read / output */
 #define KEY_UNB(k) ((unsigned)(((k) >> 44) & 1u))
+#define KEY_HALF_420(k) ((unsigned)(((k) >> 45) & 1u))
 #define KEY_BLUR_TMU(k) ((unsigned)(((k) >> 46) & 1u))
 /* bits 47-51, 52-56: colour program of texture 0, 1 (index + 1 into g_cprogs); 57, 58: saturate after it */
 #define KEY_CPROG(k, s) ((unsigned)(((k) >> ((s) ? 52 : 47)) & 31u))
@@ -692,60 +698,126 @@ ycc2p_axis(nir_builder *b, nir_def *s, nir_def *size, nir_def *ratio, nir_def *c
    }
 }
 
+/* A 2:1 4:2:0 quad puts the luma pair at 2i and 2i + 1. Its chroma
+ * positions are i - 1/4 and i + 1/4, clamped to the first or last
+ * sample at the borders. Keep the interpolated luma fraction. */
+struct half_edge { nir_def *lo, *hi; };
+static void
+half_420_axis(nir_builder *b, nir_def *s, nir_def *size, nir_def **l0, nir_def **weight,
+              nir_def **c0, struct half_edge *edge)
+{
+   nir_def *last = nir_iadd_imm(b, size, -2);
+   nir_def *z = nir_imm_int(b, 0);
+   *l0 = nir_imin(b, nir_imax(b, nir_f2i32(b, s), z), last);
+   *weight = nir_fsub(b, s, nir_i2f32(b, *l0));
+   nir_def *start = nir_iadd_imm(b, nir_ushr_imm(b, *l0, 1), -1);
+   nir_def *limit = nir_iadd_imm(b, nir_ushr_imm(b, last, 1), -2);
+   *c0 = nir_imax(b, nir_imin(b, start, limit), z);
+   edge->lo = nir_ieq_imm(b, *l0, 0);
+   edge->hi = nir_ieq(b, *l0, last);
+}
+
+/* Cb and Cr occupy separate 16-bit lanes. At each step the centre
+ * contributes three quarters and its neighbour one quarter. Keep the
+ * denominator of 16 for the colour matrix. Even at 10 bits the largest
+ * sum in either lane is 16*1023, so there is no carry or overflow.
+ * The outermost pair uses a repeated sample, exactly like clamp-to-edge. */
+static void
+half_420_pair(nir_builder *b, nir_def *const p[3], struct half_edge edge, nir_def **a, nir_def **c)
+{
+   nir_def *center = nir_bcsel(b, edge.lo, p[0], nir_bcsel(b, edge.hi, p[2], p[1]));
+   nir_def *three = nir_iadd(b, center, nir_ishl_imm(b, center, 1));
+   *a = nir_iadd(b, three, nir_bcsel(b, edge.hi, p[1], p[0]));
+   *c = nir_iadd(b, three, nir_bcsel(b, edge.lo, p[1], p[2]));
+}
+
 /* A bilinear sample of a 2-plane Y'CbCr texture: exactly sample() over fetch_ycc2p() - four RGB texels, each with
  * its own luma and its own interpolated chroma, saturated, then filtered - but the four texels share their reads.
  * They need 2 x 2 luma and 3 x 3 chroma samples: five reads of two words (three at 10 bit) instead of twenty. */
 static nir_def *
-sample_ycc2p(nir_builder *b, unsigned t, bool ten, nir_def *s, nir_def *tt, nir_def *pf, nir_def *pi)
+sample_ycc2p(nir_builder *b, unsigned t, bool ten, bool half, nir_def *s, nir_def *tt, nir_def *pf, nir_def *pi)
 {
    nir_def *cp = ubo_load(b, 4, 1, nir_imm_int(b, POFF(ycc2p) + (int)t * 16));
    nir_def *aoff = ubo_load(b, 1, 1, nir_imm_int(b, POFF(alpha_off) + (int)t * 4));
    nir_def *apitch = ubo_load(b, 1, 1, nir_imm_int(b, POFF(alpha_pitch) + (int)t * 4));
    nir_def *pitch = nir_channel(b, pi, 2), *last2 = nir_channel(b, pi, 3);
    nir_def *lx, *ly, *fx, *fy, *cx, *cy, *ux[2], *vx[2], *uy[2], *vy[2];
-   ycc2p_axis(b, s, nir_channel(b, pf, 2), nir_channel(b, cp, 0), nir_channel(b, cp, 2), &lx, &fx, &cx, ux, vx);
-   ycc2p_axis(b, tt, nir_channel(b, pf, 3), nir_channel(b, cp, 1), nir_channel(b, cp, 3), &ly, &fy, &cy, uy, vy);
+   struct half_edge ex, ey;
+   if (half) {
+      half_420_axis(b, s, nir_channel(b, pi, 0), &lx, &fx, &cx, &ex);
+      half_420_axis(b, tt, nir_channel(b, pi, 1), &ly, &fy, &cy, &ey);
+   } else {
+      ycc2p_axis(b, s, nir_channel(b, pf, 2), nir_channel(b, cp, 0), nir_channel(b, cp, 2), &lx, &fx, &cx, ux, vx);
+      ycc2p_axis(b, tt, nir_channel(b, pf, 3), nir_channel(b, cp, 1), nir_channel(b, cp, 3), &ly, &fy, &cy, uy, vy);
+   }
 
    /* the map from codes, not from 0 .. 1, to RGB: one luma factor for all three, no Cb in R, no Cr in B (ycc2p_plain) */
    nir_def *m[3];
    for (unsigned r = 0; r < 3; r++)
       m[r] = ubo_load(b, 4, 1, nir_imm_int(b, POFF(ycc) + (int)(t * 48 + r * 16)));
    const double unit = 1.0 / (ten ? 1020.0 : 255.0);
-   nir_def *my = nir_fmul_imm(b, nir_channel(b, m[0], 0), unit), *mrv = nir_fmul_imm(b, nir_channel(b, m[0], 2), unit);
-   nir_def *mgu = nir_fmul_imm(b, nir_channel(b, m[1], 1), unit), *mgv = nir_fmul_imm(b, nir_channel(b, m[1], 2), unit);
-   nir_def *mbu = nir_fmul_imm(b, nir_channel(b, m[2], 1), unit);
+   const double chroma_unit = half ? unit / 16.0 : unit;
+   nir_def *my = nir_fmul_imm(b, nir_channel(b, m[0], 0), unit);
+   nir_def *mrv = nir_fmul_imm(b, nir_channel(b, m[0], 2), chroma_unit);
+   nir_def *mgu = nir_fmul_imm(b, nir_channel(b, m[1], 1), chroma_unit), *mgv = nir_fmul_imm(b, nir_channel(b, m[1], 2), chroma_unit);
+   nir_def *mbu = nir_fmul_imm(b, nir_channel(b, m[2], 1), chroma_unit);
 
    /* luma[row][column] */
    nir_def *luma[2][2];
    nir_def *lb = ten ? nir_ishl_imm(b, lx, 1) : lx;
-   nir_def *lw = nir_imin(b, nir_iand_imm(b, lb, ~3), last2);
-   nir_def *k0 = nir_isub(b, lb, lw), *k1 = nir_iadd_imm(b, k0, ten ? 2 : 1);
-   nir_def *row = nir_iadd(b, nir_imul(b, ly, pitch), lw);
-   for (int r = 0; r < 2; r++) {
-      nir_def *w = ubo_load(b, 2, 2 + t, r ? nir_iadd(b, row, pitch) : row);
-      for (int c = 0; c < 2; c++) {
-         nir_def *k = c ? k1 : k0;
-         nir_def *x = nir_bcsel(b, nir_ilt_imm(b, k, 4), nir_channel(b, w, 0), nir_channel(b, w, 1));
-         x = nir_ushr(b, x, nir_iand_imm(b, nir_ishl_imm(b, k, 3), 31));
-         x = ten ? nir_iand_imm(b, nir_ushr_imm(b, x, 6), 1023) : nir_iand_imm(b, x, 255);
-         luma[r][c] = nir_fmul(b, nir_u2f32(b, x), my);
+   if (half) {
+      /* Each horizontal pair lies wholly in one naturally aligned
+       * word, even when it ends exactly on the row boundary. */
+      nir_def *row = nir_iadd(b, nir_imul(b, ly, pitch), nir_iand_imm(b, lb, ~3));
+      for (int r = 0; r < 2; r++) {
+         nir_def *w = ubo_load(b, 1, 2 + t, r ? nir_iadd(b, row, pitch) : row);
+         if (!ten)
+            w = nir_ushr(b, w, nir_ishl_imm(b, nir_iand_imm(b, lb, 2), 3));
+         nir_def *p = ten ? nir_iand_imm(b, nir_ushr_imm(b, w, 6), 1023) : nir_iand_imm(b, w, 255);
+         nir_def *q = ten ? nir_ushr_imm(b, w, 22) : nir_iand_imm(b, nir_ushr_imm(b, w, 8), 255);
+         luma[r][0] = nir_fmul(b, nir_u2f32(b, p), my);
+         luma[r][1] = nir_fmul(b, nir_u2f32(b, q), my);
+      }
+   } else {
+      nir_def *lw = nir_imin(b, nir_iand_imm(b, lb, ~3), last2);
+      nir_def *k0 = nir_isub(b, lb, lw), *k1 = nir_iadd_imm(b, k0, ten ? 2 : 1);
+      nir_def *row = nir_iadd(b, nir_imul(b, ly, pitch), lw);
+      for (int r = 0; r < 2; r++) {
+         nir_def *w = ubo_load(b, 2, 2 + t, r ? nir_iadd(b, row, pitch) : row);
+         for (int c = 0; c < 2; c++) {
+            nir_def *k = c ? k1 : k0;
+            nir_def *x = nir_bcsel(b, nir_ilt_imm(b, k, 4), nir_channel(b, w, 0), nir_channel(b, w, 1));
+            x = nir_ushr(b, x, nir_iand_imm(b, nir_ishl_imm(b, k, 3), 31));
+            x = ten ? nir_iand_imm(b, nir_ushr_imm(b, x, 6), 1023) : nir_iand_imm(b, x, 255);
+            luma[r][c] = nir_fmul(b, nir_u2f32(b, x), my);
+         }
       }
    }
 
    /* chroma: three rows, each brought to the two texel columns, then to the two texel rows */
    nir_def *h[2][3];
+   if (half)
+      cy = nir_ushr_imm(b, ly, 1);
    nir_def *cb = nir_iadd(b, nir_iadd(b, aoff, nir_imul(b, cy, apitch)), nir_ishl_imm(b, cx, ten ? 2 : 1));
    nir_def *odd = ten ? NULL : nir_ine_imm(b, nir_iand_imm(b, cb, 2), 0);
    nir_def *cw = ten ? cb : nir_iand_imm(b, cb, ~3);
    for (int r = 0; r < 3; r++) {
       nir_def *c[3];
-      nir_def *w = ubo_load(b, ten ? 3 : 2, 2 + t, cw);
-      if (r < 2)
+      /* The three reads already have independent row addresses.
+       * Repeat the first and last row in the load rather than selecting
+       * between the rows again for every interpolated column. */
+      nir_def *at = cw;
+      /* Test the actual chroma row, even for an off-quad helper lane. */
+      if (half && r == 0) at = nir_bcsel(b, nir_ieq_imm(b, cy, 0), cw, nir_isub(b, cw, apitch));
+      if (half && r == 2) at = nir_bcsel(b, ey.hi, cw, nir_iadd(b, cw, apitch));
+      nir_def *w = ubo_load(b, ten ? 3 : 2, 2 + t, at);
+      if (!half && r < 2)
          cw = nir_iadd(b, cw, apitch);
       if (ten) {
          for (int k = 0; k < 3; k++) {
             nir_def *x = nir_channel(b, w, k);
-            c[k] = nir_vec2(b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, x, 6), 1023)), nir_u2f32(b, nir_ushr_imm(b, x, 22)));
+            c[k] = half ? nir_iand_imm(b, nir_ushr_imm(b, x, 6), 0x03ff03ff) :
+                   nir_vec2(b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, x, 6), 1023)), nir_u2f32(b, nir_ushr_imm(b, x, 22)));
          }
       } else {
          nir_def *w0 = nir_channel(b, w, 0), *w1 = nir_channel(b, w, 1);
@@ -753,16 +825,35 @@ sample_ycc2p(nir_builder *b, unsigned t, bool ten, nir_def *s, nir_def *tt, nir_
          nir_def *lo1 = nir_iand_imm(b, w1, 0xffff), *hi1 = nir_ushr_imm(b, w1, 16);
          nir_def *x[3] = { nir_bcsel(b, odd, hi0, lo0), nir_bcsel(b, odd, lo1, hi0), nir_bcsel(b, odd, hi1, lo1) };
          for (int k = 0; k < 3; k++)
-            c[k] = nir_vec2(b, nir_u2f32(b, nir_iand_imm(b, x[k], 0xff)), nir_u2f32(b, nir_ushr_imm(b, x[k], 8)));
+            c[k] = half ? nir_iand_imm(b, nir_ior(b, x[k], nir_ishl_imm(b, x[k], 8)), 0x00ff00ff) :
+                   nir_vec2(b, nir_u2f32(b, nir_iand_imm(b, x[k], 0xff)), nir_u2f32(b, nir_ushr_imm(b, x[k], 8)));
       }
-      for (int k = 0; k < 2; k++)
-         h[k][r] = lerp3(b, c, ux[k], vx[k]);
+      if (half)
+         half_420_pair(b, c, ex, &h[0][r], &h[1][r]);
+      else
+         for (int k = 0; k < 2; k++)
+            h[k][r] = lerp3(b, c, ux[k], vx[k]);
    }
-   nir_def *line[2];
+   nir_def *line[2], *packed[2][2];
+   if (half)
+      for (int k = 0; k < 2; k++) {
+         nir_def *center = h[k][1];
+         nir_def *three = nir_iadd(b, center, nir_ishl_imm(b, center, 1));
+         packed[0][k] = nir_iadd(b, three, h[k][0]);
+         packed[1][k] = nir_iadd(b, three, h[k][2]);
+      }
    for (int r = 0; r < 2; r++) {
       nir_def *px[2];
       for (int k = 0; k < 2; k++) {
-         nir_def *c = lerp3(b, h[k], uy[r], vy[r]), *cbv = nir_channel(b, c, 0), *crv = nir_channel(b, c, 1), *rgb[3];
+         nir_def *cbv, *crv, *rgb[3];
+         if (half) {
+            cbv = nir_u2f32(b, nir_iand_imm(b, packed[r][k], 0xffff));
+            crv = nir_u2f32(b, nir_ushr_imm(b, packed[r][k], 16));
+         } else {
+            nir_def *c = lerp3(b, h[k], uy[r], vy[r]);
+            cbv = nir_channel(b, c, 0);
+            crv = nir_channel(b, c, 1);
+         }
          rgb[0] = nir_fadd(b, nir_fmul(b, crv, mrv), nir_channel(b, m[0], 3));
          rgb[1] = nir_fadd(b, nir_fadd(b, nir_fmul(b, cbv, mgu), nir_channel(b, m[1], 3)),
                            nir_fmul(b, crv, mgv));
@@ -893,6 +984,7 @@ bilinear(nir_builder *b, unsigned t, unsigned fmt, nir_def *base, nir_def *s, ni
 
 #define KEY_ONEPASS (1ull << 60) /* the whole key of the pipeline that copies RT0 to RT1 */
 static bool g_ycc_texels; /* KEY_YCC_TEXELS of the shader being built (build_fs, under g_lock) */
+static bool g_half_420;   /* KEY_HALF_420 of it */
 static bool g_next[2];    /* KEY_NEXT of it */
 static nir_def *
 sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv)
@@ -907,7 +999,7 @@ sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv)
    s = nir_fadd_imm(b, s, -0.5);
    tt = nir_fadd_imm(b, tt, -0.5);
    if (mfws_fmt_ycc_planes(fmt) && !g_ycc_texels)
-      return sample_ycc2p(b, t, fmt == MFWS_FMT_X420, s, tt, pf, pi);
+      return sample_ycc2p(b, t, fmt == MFWS_FMT_X420, g_half_420 && !t, s, tt, pf, pi);
    nir_def *c = bilinear(b, t, fmt, NULL, s, tt, w, h, pitch);
    if (!g_next[t])
       return c;
@@ -1680,6 +1772,7 @@ build_fs(uint64_t key)
       return b.shader;
    }
    g_ycc_texels = KEY_YCC_TEXELS(key);
+   g_half_420 = KEY_HALF_420(key);
    g_next[0] = KEY_NEXT(key, 0);
    g_next[1] = KEY_NEXT(key, 1);
    const bool xr = KEY_XR10(key);
@@ -1718,6 +1811,17 @@ build_fs(uint64_t key)
    nir_def *out;
    switch (KEY_OP(key)) {
    case MFWS_OP_IMG: {
+      if (KEY_BGRA_COPY(key)) {
+         nir_def *xy = nir_f2u32(&b, nir_load_frag_coord(&b));
+         nir_def *plan = ubo_load(&b, 4, 1, nir_imm_int(&b, POFF(tex[0].direct)));
+         nir_def *row = nir_imul(&b, nir_channel(&b, xy, 1), nir_channel(&b, plan, 2));
+         nir_def *byte = nir_iadd(&b, row, nir_ishl_imm(&b, nir_channel(&b, xy, 0), 2));
+         nir_def *offset = nir_umin(&b, nir_iadd(&b, byte, nir_channel(&b, plan, 3)), nir_channel(&b, plan, 0));
+         nir_def *c = nir_unpack_unorm_4x8(&b, ubo_load(&b, 1, 2, offset));
+         out = nir_vec4(&b, nir_channel(&b, c, 2), nir_channel(&b, c, 1), nir_channel(&b, c, 0),
+                        KEY_IN(key, 0) == MFWS_IN_XRG ? one : nir_channel(&b, c, 3));
+         break;
+      }
       if (KEY_TF(key) == MFWS_TF_CMA) {
          nir_def *cs = nir_fsat(&b, col);
          nir_def *ca = nir_channel(&b, cs, 3);
@@ -3530,6 +3634,38 @@ cover_locked(const struct mfws_draw *d, uint32_t ntri, bool opaque, int x0, int 
    mf_job_cover(&g_batch.job, touch, nt, full, nf);
 }
 
+/* Only full-screen filtered images. Tests cover a desktop with up to
+ * thirteen overlays and a 4K Main 10 picture with one control layer.
+ * The compositor has already selected any one-fetch replacement. */
+static uint8_t
+short_tile_limit(const struct mfws_draw *d, const struct stage_draw *n, bool linear, uint64_t cp)
+{
+   const struct mfws_surface *s = &d->tex[0], *t = &d->dst;
+   if (t->width != 1920 || (t->height != 1200 && t->height != 1080) ||
+       t->fmt != MFWS_FMT_BGRA8 || t->bpp != 4 || n->op != MFWS_OP_IMG || n->ntex != 1 ||
+       !s->handle || !s->normalized || !linear || d->texfn || s->next_mix ||
+       !d->strip || d->count != 4 || d->clip_x0 || d->clip_y0 ||
+       d->clip_x1 != (int)t->width || d->clip_y1 != (int)t->height ||
+       (d->blend != MFWS_BLEND_NONE && d->blend != MFWS_BLEND_SOVER))
+      return 0;
+   if (s->fmt == MFWS_FMT_X420)
+      return KEY_HALF_420(cp) && n->in[0] == MFWS_IN_XRG && s->width == 3840 && s->height == 2160 ? 2 : 0;
+   if (s->fmt != MFWS_FMT_BGRA8 || n->in[0] != MFWS_IN_TEX || cp ||
+       s->width < 1200 || s->height < 720 || s->width > t->width || s->height > t->height)
+      return 0;
+   for (unsigned i = 0; i < 4; i++) {
+      const struct mfws_vertex *v = d->verts + i;
+      if (v->u0 != (i & 1) || v->v0 != (i >> 1) ||
+          v->x != d->verts[i & 1].x || v->y != d->verts[i & 2].y)
+         return 0;
+   }
+   const bool full = d->verts[0].x <= 0 && d->verts[0].y <= 0 &&
+                     d->verts[0].x >= -128 && d->verts[0].y >= -128 &&
+                     d->verts[3].x >= t->width && d->verts[3].y >= t->height &&
+                     d->verts[3].x <= t->width + 128 && d->verts[3].y <= t->height + 128;
+   return full ? 14 : 0;
+}
+
 static int
 draw_locked(const struct mfws_draw *d)
 {
@@ -3751,8 +3887,14 @@ draw_locked(const struct mfws_draw *d)
                         : (((d->blur_taps - 100) & 1) ? 2u : 3u);
       extra = bm | (d->blur_div_a ? 4u : 0u);
    }
-   const uint64_t key = KEY(n.op, n.in[0], n.in[1], n.fmt[0], n.used[0] && d->tex[0].linear ? 1 : 0, n.fmt[1],
-                            n.used[1] && d->tex[1].linear ? 1 : 0, hw, xr, sb, d->texfn, extra, f16, xr2p, xr1p);
+   /* In an aligned image the three neighbouring texels have zero weight.
+    * Select the existing one-fetch shader. Preserve fractional positioning,
+    * minification, blur, colour conversion and multiplanar video sampling. */
+   bool linear[2] = {n.used[0] && d->tex[0].linear, n.used[1] && d->tex[1].linear};
+   if (dfmt == MFWS_FMT_BGRA8 || dfmt == MFWS_FMT_RGBA8 || f16)
+      for (unsigned t = 0; t < 2; ++t)
+         if (linear[t] && mfws_single_fetch(d, t, n.op, n.in[t]))
+            linear[t] = false;
    struct blur_region crop = {0};
    const bool tiled = n.op == MFWS_OP_BLUR && blur_region(d, &crop) &&
                       !(g_batch.active && same_surface(&g_batch.dst, &d->dst) &&
@@ -3775,6 +3917,16 @@ draw_locked(const struct mfws_draw *d)
       if (n.used[t] && s->next_mix > 0.0f)
          cp_key |= 1ull << (61 + t);
    }
+   if (n.used[0] && mfws_fmt_ycc_planes(n.fmt[0]) && !KEY_YCC_TEXELS(cp_key) &&
+       mfws_half_420(d, n.op, n.in[0]))
+      cp_key |= 1ull << 45;
+   struct mfws_bgra_copy direct;
+   if (!cp_key && n.used[0] && mfws_plan_bgra_copy(d, n.op, n.in[0], &direct)) {
+      cp_key |= 1ull << 43;
+      linear[0] = false;
+   }
+   const uint64_t key = KEY(n.op, n.in[0], n.in[1], n.fmt[0], linear[0], n.fmt[1],
+                            linear[1], hw, xr, sb, d->texfn, extra, f16, xr2p, xr1p);
    const uint32_t param_need = PARAM_STRIDE * (1 + cp_blocks);
    const struct mf_render_pipeline *p = get_pipe(key | cp_key |
                                                  (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 |
@@ -3922,6 +4074,8 @@ draw_locked(const struct mfws_draw *d)
          tp->last2 = (int32_t)(((s->width - 1u) * (n.fmt[t] == MFWS_FMT_X420 ? 2u : 1u)) & ~3u) - 4;
       }
    }
+   if (KEY_BGRA_COPY(cp_key))
+      dp->tex[0].direct = direct;
    for (int t = 0, k = 1; t < ntex; t++)
       if (KEY_CPROG(cp_key, t))
          memcpy((uint8_t *)dp + PARAM_STRIDE * k++, d->tex[t].cparams, CPROG_BYTES);
@@ -4089,6 +4243,14 @@ draw_locked(const struct mfws_draw *d)
                          n.in[0] != MFWS_IN_DST && n.in[1] != MFWS_IN_DST, x0, y0, x1, y1);
    g_batch.vb_used += nv * VERTEX_STRIDE;
    g_batch.param_used += param_need;
+   if (!g_batch.draws) {
+      g_batch.short_tile_limit = g_batch.job.load == MF_LOAD_CLEAR && nv == 6 && !wdis
+                                 ? short_tile_limit(d, &n, linear[0], cp_key) : 0;
+   } else if (g_batch.short_tile_limit &&
+              (n.op != MFWS_OP_IMG || nv != 6 || ntex != 1 || wdis || n.in[0] != MFWS_IN_TEX ||
+               n.fmt[0] != MFWS_FMT_BGRA8 || d->blend != MFWS_BLEND_SOVER || d->texfn)) {
+      g_batch.short_tile_limit = 0;
+   }
    g_batch.draws++;
    if (n.op == MFWS_OP_BLUR && !(g_batch.ops & (1u << MFWS_OP_BLUR))) {
       float reach = 0.0f;
@@ -4159,23 +4321,29 @@ mfws_wrote(uint32_t handle, uint64_t gen)
    pthread_mutex_unlock(&g_lock);
 }
 
+static bool
+scanout_pair(const struct mfws_surface *src, const struct mfws_surface *bgra)
+{
+   return src->handle && bgra->handle && bgra->handle != src->handle &&
+          bgra->width == src->width && bgra->height == src->height &&
+          bgra->fmt == MFWS_FMT_BGRA8 && bgra->bpp == 4 && bgra->width <= bgra->pitch / 4u &&
+          (uint64_t)bgra->bo_offset + (uint64_t)bgra->pitch * bgra->height <= bgra->len;
+}
+
 void
 mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface *bgra)
 {
+   if (src->fmt != MFWS_FMT_RGBA16F || !scanout_pair(src, bgra))
+      return;
    pthread_mutex_lock(&g_lock);
    uint32_t at = ~0u;
    for (uint32_t i = 0; i < sizeof(g_twins) / sizeof(g_twins[0]); i++)
       if (g_twins[i].bgra.handle && g_twins[i].src.handle == src->handle && g_twins[i].src.va == src->va)
          at = i;
-   const bool ok = bgra->handle && (src->fmt == MFWS_FMT_RGBA16F || src->fmt == MFWS_FMT_BGRA8) && bgra->fmt == MFWS_FMT_BGRA8 && bgra->bpp == 4 &&
-                   bgra->width == src->width && bgra->height == src->height && bgra->handle != src->handle &&
-                   (uint64_t)bgra->bo_offset + (uint64_t)bgra->pitch * bgra->height <= bgra->len;
-   if (ok) {
-      if (at == ~0u)
-         at = g_twin_next++ % (sizeof(g_twins) / sizeof(g_twins[0]));
-      g_twins[at].src = *src;
-      g_twins[at].bgra = *bgra;
-   }
+   if (at == ~0u)
+      at = g_twin_next++ % (sizeof(g_twins) / sizeof(g_twins[0]));
+   g_twins[at].src = *src;
+   g_twins[at].bgra = *bgra;
    pthread_mutex_unlock(&g_lock);
 }
 
@@ -4196,20 +4364,22 @@ mfws_onepass_forget(uint32_t bgra_handle)
 
 /* The BGRA8 tiles in the tile buffer are what the display reads: write them to both surfaces. */
 static int
-copy_locked(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n)
+copy_locked(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n)
 {
-   if (!g_inited || g_dead || !g_batch.active || !g_batch.draws || n <= 0 || n > 96 || !same_surface(&g_batch.dst, src))
-      return 0;
-   const struct mfws_surface *twin = twin_of(src);
-   if (!twin || twin->handle != bgra_handle)
+   if (!g_inited || g_dead || !g_batch.active || !g_batch.draws || g_batch.job.has_copy || n <= 0 || n > 96 ||
+       !same_surface(&g_batch.dst, src) || !scanout_pair(src, bgra) || mfws_off("onepass"))
       return 0;
    struct mf_rect touch[96];
    for (int i = 0; i < n; i++)
       touch[i] = (struct mf_rect){ rects[i][0], rects[i][1], rects[i][2], rects[i][3] };
    struct mf_surface copy;
-   twin_surface_locked(twin, &copy);
+   twin_surface_locked(bgra, &copy);
    if (!mf_job_copy(&g_batch.job, &copy, touch, (uint32_t)n))
       return 0;
+   if (g_batch.draws <= g_batch.short_tile_limit && !g_batch.nparts &&
+       n == 1 && !touch[0].x0 && !touch[0].y0 &&
+       touch[0].x1 == (int)src->width && touch[0].y1 == (int)src->height)
+      mf_job_short_scanout(&g_batch.job, &g_slots[g_cur_slot].pool);
    g_batch.ops |= 1u << 31;
    return 1;
 }
@@ -4220,8 +4390,7 @@ static int
 copy_tiles_locked(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n)
 {
    if (!g_inited || g_dead || n <= 0 || n > 96 || src->fmt != MFWS_FMT_BGRA8 ||
-       bgra->fmt != MFWS_FMT_BGRA8 || src->width != bgra->width || src->height != bgra->height ||
-       !src->handle || !bgra->handle || src->handle == bgra->handle || mfws_off("tilecopy"))
+       !scanout_pair(src, bgra) || mfws_off("tilecopy"))
       return 0;
    struct mf_rect touch[96];
    for (int i = 0; i < n; i++)
@@ -4310,12 +4479,12 @@ onepass_locked(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects
 }
 
 int
-mfws_onepass(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n)
+mfws_onepass(const struct mfws_surface *src, const struct mfws_surface *bgra, int (*rects)[4], int n)
 {
    pthread_mutex_lock(&g_lock);
    unpark_locked();
-   const int r = src->fmt == MFWS_FMT_BGRA8 ? copy_locked(src, bgra_handle, rects, n)
-                                             : onepass_locked(src, bgra_handle, rects, n);
+   const int r = src->fmt == MFWS_FMT_BGRA8 ? copy_locked(src, bgra, rects, n)
+                                             : onepass_locked(src, bgra->handle, rects, n);
    pthread_mutex_unlock(&g_lock);
    return r;
 }

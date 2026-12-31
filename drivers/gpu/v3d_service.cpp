@@ -10,7 +10,7 @@
  *   5: SUBMIT_CL  -> structIn (ClJobReq)  -> scalarOut[0]=elapsedUs
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
  *   7: CACHE_SYNC -> scalarIn[0]=handle
- *  32..36, 38: HEVC decoder, see hevc_uapi.h
+ *  32..36, 38..39: HEVC decoder, see hevc_uapi.h
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
  *  17: SCANOUT_FLIP    -> scalarIn[0]=index -> scalarOut[0]=HVS frame counter when armed
@@ -37,6 +37,7 @@ inline constexpr uint32_t kUcTaskOffset    = 0x180u;
 
 ServiceClass<kSgxInstanceSize> profilerNode{};
 ServiceClass<kSgxInstanceSize> scaler{};
+IOService *pending_hdr_parent = nullptr;
 ServiceClass<kSvcInstanceSize> accelerator{};
 ServiceClass<kUcInstanceSize> clients{};
 Publication live{};
@@ -244,7 +245,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args) return kIOReturnBadArgument;
     switch (selector) {
-        case 32u: case 33u: case 34u: case 35u: case 36u: case 38u:
+        case 32u: case 33u: case 34u: case 35u: case 36u: case 38u: case 39u:
             return pectin::hevc::service::call(uc_owner(self), client_task(self), selector, *args);
         case PECTIN_GPU_INFO: {  /* GET_INFO */
             if (!args->structureOutput || args->structureOutputSize < sizeof(v3d::DeviceInfo)) {
@@ -730,7 +731,6 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    if (hasScaler) publish_scaler(resources);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
@@ -744,6 +744,7 @@ IOService *publish_accelerator() noexcept {
         }
     }
     kpi_IOService_registerService(svc, 0);
+    if (hasScaler) __atomic_store_n(&pending_hdr_parent, resources, __ATOMIC_RELEASE);
     return svc;
 }
 
@@ -753,6 +754,13 @@ bool register_service() noexcept {
     if (!v3d::is_online() || !live.install(publish_accelerator)) return false;
     update_perf_stats();
     return true;
+}
+
+// 26B131 also selects IOSurfaceAccelerator for mirror copies if this service exists.
+// Wait for the display driver to check both boot monitors before publishing.
+void publish_hdr_capability() noexcept {
+    if (auto *parent = __atomic_exchange_n(&pending_hdr_parent, nullptr, __ATOMIC_ACQ_REL))
+        publish_scaler(parent);
 }
 
 #if PECTIN_EL2_DIAGNOSTICS
@@ -832,6 +840,8 @@ void update_perf_stats() noexcept {
     put_u64("PectinPrimaryFlipsArmed", display_stats.armed);
     put_u64("PectinPrimaryFlipsConfirmed", display_stats.confirmed);
     put_u64("PectinPrimaryFlipsUncertain", display_stats.uncertain);
+    put_u64("PectinFilmSwapsArmed", display_stats.film_armed);
+    put_u64("PectinFilmSwapsConfirmed", display_stats.film_confirmed);
     put_u64("PectinSecondFlipsArmed", second_stats.armed);
     put_u64("PectinSecondFlipsConfirmed", second_stats.confirmed);
     put_u64("PectinSecondCopiesStarted", second_stats.presentation.copies);

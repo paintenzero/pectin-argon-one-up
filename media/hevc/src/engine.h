@@ -59,5 +59,17 @@ void mhe_finish(struct mhe *e);     // returns when everything submitted was emi
 // No emit after it returns, also when called from emit itself. Frees e.
 void mhe_destroy(struct mhe *e);
 bool mhe_in_software(struct mhe *e);    // right now
+struct mhe_columns {
+    const uint8_t *base;
+    size_t bytes;
+    uint32_t pitch, chroma, x, y;
+};
+typedef void *(*mhe_copy_rows)(void *context, const struct mhe_info *info, const struct mhe_columns *columns);
+// Only before the first sample, and only if both the stream and kernel support this output.
+bool mhe_can_reduce(const struct mhe *e);
+bool mhe_reduce(struct mhe *e, bool half);
+bool mhe_reduced(struct mhe *e);
+bool mhe_enable_panel(struct mhe *e, mhe_copy_rows copy);
+bool mhe_panel_enabled(struct mhe *e);
 bool mhe_available(void);           // asks the kernel
 #endif
