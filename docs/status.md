@@ -75,7 +75,7 @@ SSDs without their own DRAM can borrow up to 128 MiB of the Pi’s memory. The b
 
 ## Monitoring and cooling
 
-The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. On the Pi 5, setting the speed by hand and returning to automatic control also worked.
+The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. Mac apps such as Stats can also [set the speed](cooling.md#monitoring-and-manual-control) of a fan with a speed signal.
 
 - Several temperature labels can refer to the same chip sensor.
 - [Power readings](cooling.md#power-readings) don’t show what the whole board or the CPU uses.

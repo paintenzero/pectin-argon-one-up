@@ -1451,9 +1451,9 @@ stencil_keeps(const struct mf_stencil_face *f)
    return f->func == MF_COMPARE_ALWAYS && f->depth_fail_op == MF_STENCIL_KEEP;
 }
 
-/* What the early depth test can do for a draw (v3dv_pipeline.c v3dv_compute_ez_state). Fragment
- * functions cannot write to memory yet. Once they can, the compiler has to be told (info.num_ssbos),
- * or hidden pixels would lose their writes. */
+/* What the early depth test can do for a draw (v3dv_pipeline.c v3dv_compute_ez_state). A
+ * fragment function that writes to memory turns the test off for its own draws, unless it has
+ * [[early_fragment_tests]] (rp_compile_variant sets info.num_ssbos). */
 static enum mf_early_depth
 draw_early_depth(const struct mf_draw *draw)
 {

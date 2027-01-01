@@ -3,6 +3,6 @@
 
 namespace pectin::scaler {
 
-void publish(IOService *resources) noexcept;
+void publish(IOService *resources, bool hdr) noexcept;
 
 }  // namespace pectin::scaler

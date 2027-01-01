@@ -251,6 +251,12 @@ fmt_is_tmu_only(const struct fmt_desc *f)
    return f && (f->id == F_ASTC || f->id == F_ETC);
 }
 
+static bool
+fmt_is_compressed(const struct fmt_desc *f)
+{
+   return fmt_is_tmu_only(f) || (f && f->id == F_BC);
+}
+
 static const struct fmt_desc *
 fmt_lookup(uint32_t mtl)
 {
@@ -861,6 +867,7 @@ struct lower_ctx {
     * mip_slot_base + t of the parameter block (RP_MIP_TABLE); *mip_used gets its bit */
    uint32_t *mip_used;
    unsigned mip_slot_base;
+   uint32_t tex_written;   /* a fragment function: the texture slots it writes */
    uint32_t ib_w, ib_h; /* compute explicit imageblock size (0 = none) */
    uint32_t local[3];   /* compute logical workgroup size (0 = unspecified) */
    bool has_ib_flush;   /* shader contains deferred imageblock slice flush(es) */
@@ -870,13 +877,19 @@ struct lower_ctx {
 };
 
 static nir_def *
+tex_ssbo(nir_builder *b, const struct lower_ctx *lc, unsigned t)
+{
+   return nir_imm_int(b, (int)((lc->ubo ? lc->tex_mem_base : MFCS_TEX_SSBO_BASE) + t));
+}
+
+static nir_def *
 tex_mem_load(nir_builder *b, const struct lower_ctx *lc, unsigned ncomp, unsigned t, nir_def *addr,
              unsigned align)
 {
-   if (lc->ubo)
+   if (lc->ubo && !(lc->tex_written & (1u << (t & 31))))
       return nir_load_ubo(b, ncomp, 32, nir_imm_int(b, (int)(lc->tex_mem_base + t)), addr, .align_mul = align,
                           .align_offset = 0, .range_base = 0, .range = ~0u);
-   return nir_load_ssbo(b, ncomp, 32, nir_imm_int(b, MFCS_TEX_SSBO_BASE + (int)t), addr, .align_mul = align,
+   return nir_load_ssbo(b, ncomp, 32, tex_ssbo(b, lc, t), addr, .align_mul = align,
                         .align_offset = 0);
 }
 
@@ -1786,8 +1799,7 @@ store_texel(nir_builder *b, const struct lower_ctx *lc, const struct fmt_desc *f
    nir_def *base_off = layer_off(b, f, nir_channel(b, pr, 3), layer, nir_channel(b, pr, 1), nir_channel(b, pr, 2));
    if (!def_is_const_zero(base_off))
       addr = nir_iadd(b, base_off, addr);
-   nir_def *idx = nir_imm_int(b, MFCS_TEX_SSBO_BASE + (int)t);
-   store_texel_at(b, f, idx, addr, val);
+   store_texel_at(b, f, tex_ssbo(b, lc, t), addr, val);
    nir_pop_if(b, NULL);
 }
 
@@ -2388,8 +2400,8 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    if (in->intrinsic != nir_intrinsic_image_store)
       return false;
-   if (lc->ubo) {
-      snprintf(lc->err, lc->err_size, "texture writes from vertex/fragment functions are not supported");
+   if (lc->ubo && b->shader->info.stage != MESA_SHADER_FRAGMENT) {
+      snprintf(lc->err, lc->err_size, "texture writes from vertex functions are not supported");
       lc->failed = true;
       return false;
    }
@@ -2400,6 +2412,10 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    const unsigned slot = nir_src_as_uint(in->src[0]);
    const struct fmt_desc *f = slot_fmt(lc, slot);
+   if (!f && lc->unbound_zero) {
+      nir_instr_remove(instr);   /* nothing bound: nowhere to write */
+      return true;
+   }
    if (!f) {
       snprintf(lc->err, lc->err_size, "texture %u (write): no texture bound or unsupported pixel format", slot);
       lc->failed = true;
@@ -4935,7 +4951,7 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          snprintf(err, err_size, "%s: texture %u pixel format %u is not supported", p->name, t, bt->pixel_format);
          return 0;
       }
-      if (fmt_is_tmu_only(f) && (p->tex_write_mask & (1u << t))) {
+      if (fmt_is_compressed(f) && (p->tex_write_mask & (1u << t))) {
          snprintf(err, err_size, "%s: texture %u (compressed) cannot be written", p->name, t);
          return 0;
       }
@@ -5514,6 +5530,7 @@ struct rp_stage {
    const struct nir_shader_compiler_options *options;
    struct mf_air_info info;
    uint32_t tex_mask, smp_mask;
+   uint32_t tex_write_mask;   /* those of tex_mask that a fragment function writes */
    /* fragment: texture slots every access of which can go to the TMU, and the
     * argument samplers used only with such slots (their state is not compiled in) */
    uint32_t tmu_tex_mask, tmu_smp_mask;
@@ -5641,29 +5658,36 @@ enum rp_xlate {
 };
 
 static void
-rp_scan_textures(nir_shader *s, uint32_t *tex_mask, uint32_t *smp_mask)
+rp_scan_textures(struct rp_stage *st)
 {
-   nir_foreach_function_impl(impl, s) {
+   nir_foreach_function_impl(impl, st->tmpl) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_image_store)
+                  st->tex_write_mask |= 1u << (nir_src_as_uint(in->src[0]) & 31);
+            }
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *t = nir_instr_as_tex(instr);
-            *tex_mask |= 1u << (t->texture_index & 31);
+            st->tex_mask |= 1u << (t->texture_index & 31);
             if (t->op != nir_texop_txf && t->op != nir_texop_txf_ms && t->op != nir_texop_txs &&
                 t->op != nir_texop_query_levels)
-               *smp_mask |= 1u << (t->sampler_index & 31);
+               st->smp_mask |= 1u << (t->sampler_index & 31);
          }
       }
    }
+   st->tex_mask |= st->tex_write_mask;
 }
 
 /* Which fragment texture slots are only ever sampled/read in ways the TMU path
- * takes (rp_tmu_try), and which argument samplers are only used with them. */
+ * takes (rp_tmu_try), and which argument samplers are only used with them.
+ * The TMU samples a copy, so a slot that the function also writes is read from memory. */
 static void
-rp_scan_tmu(nir_shader *s, unsigned units, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[MFCS_MAX_TEXTURES])
+rp_scan_tmu(nir_shader *s, uint32_t written, unsigned units, uint32_t *tex_ok, uint32_t *smp_ok, uint32_t tex_smp[MFCS_MAX_TEXTURES])
 {
-   uint32_t tex_bad = 0, smp_bad = 0, tex_seen = 0, smp_seen = 0;
+   uint32_t tex_bad = written, smp_bad = 0, tex_seen = 0, smp_seen = 0;
    memset(tex_smp, 0, MFCS_MAX_TEXTURES * sizeof(tex_smp[0]));
    nir_foreach_function_impl(impl, s) {
       nir_foreach_block(block, impl) {
@@ -5736,7 +5760,7 @@ uint32_t
 mfcs_pipeline_unsampled_textures(const struct mfcs_pipeline *p)
 {
    uint32_t tmu, smp, tex_smp[MFCS_MAX_TEXTURES];
-   rp_scan_tmu(p->tmpl, MF_CS_MAX_TEXTURES, &tmu, &smp, tex_smp);
+   rp_scan_tmu(p->tmpl, 0, MF_CS_MAX_TEXTURES, &tmu, &smp, tex_smp);
    return p->tex_read_mask & ~tmu;
 }
 
@@ -6088,9 +6112,9 @@ rp_translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *
    // a cache hit or a fresh translation. Stores and atomics set this flag.
    p->vs.read_only = !p->vs.tmpl->info.writes_memory;
    p->fs.read_only = !p->fs.tmpl->info.writes_memory;
-   rp_scan_textures(p->vs.tmpl, &p->vs.tex_mask, &p->vs.smp_mask);
-   rp_scan_textures(p->fs.tmpl, &p->fs.tex_mask, &p->fs.smp_mask);
-   rp_scan_tmu(p->fs.tmpl, MF_MAX_DRAW_TEXTURES, &p->fs.tmu_tex_mask, &p->fs.tmu_smp_mask, p->fs.tmu_tex_smp);
+   rp_scan_textures(&p->vs);
+   rp_scan_textures(&p->fs);
+   rp_scan_tmu(p->fs.tmpl, p->fs.tex_write_mask, MF_MAX_DRAW_TEXTURES, &p->fs.tmu_tex_mask, &p->fs.tmu_smp_mask, p->fs.tmu_tex_smp);
    logf_("mfrp: pipeline %s: VS %u / FS %u LLVM instructions, %u varyings, RTs %u, buffers vs 0x%x fs 0x%x, "
          "textures vs 0x%x fs 0x%x, fb fetch 0x%x, attributes %u (AIR translated in %llu ms)", p->name,
          p->vs.info.instructions, p->fs.info.instructions, vary.count, p->nrt, p->vs.info.buffer_mask,
@@ -6347,7 +6371,8 @@ rp_apply_config(const struct mfrp_pipeline *p, nir_shader *s, const struct rp_ke
    bool known = false;
    for (unsigned i = 0; i < sizeof(key->fs_values); i++)
       known |= key->fs_values[i] != 0;
-   if (!key->fs_config_size && !known)
+   /* it could merge the reads of a texture before and after a write to it */
+   if ((!key->fs_config_size && !known) || p->fs.tex_write_mask)
       return;
    bool more;
    do {
@@ -6441,7 +6466,7 @@ rp_fragment_shader(const struct mfrp_pipeline *p, const struct rp_key *key)
    return s;
 }
 
-/* fragment [[buffer(n)]] -> UBO RP_UBO_FS_BUF + n */
+/* fragment [[buffer(n)]] -> UBO or SSBO RP_UBO_FS_BUF + n (the draw has one table for both) */
 static void
 rp_remap_fs_buffers(nir_shader *s)
 {
@@ -6452,13 +6477,16 @@ rp_remap_fs_buffers(nir_shader *s)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]))
+            nir_src *buf = &in->src[in->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0];
+            if ((in->intrinsic != nir_intrinsic_load_ubo && in->intrinsic != nir_intrinsic_load_ssbo &&
+                 in->intrinsic != nir_intrinsic_store_ssbo && in->intrinsic != nir_intrinsic_ssbo_atomic &&
+                 in->intrinsic != nir_intrinsic_ssbo_atomic_swap) || !nir_src_is_const(*buf))
                continue;
-            const unsigned idx = nir_src_as_uint(in->src[0]);
+            const unsigned idx = nir_src_as_uint(*buf);
             if (idx >= MFCS_MAX_BUFFERS)
                continue;
             b.cursor = nir_before_instr(instr);
-            nir_src_rewrite(&in->src[0], nir_imm_int(&b, (int)(RP_UBO_FS_BUF + idx)));
+            nir_src_rewrite(buf, nir_imm_int(&b, (int)(RP_UBO_FS_BUF + idx)));
          }
       }
       nir_progress(true, impl, nir_metadata_control_flow);
@@ -6681,7 +6709,8 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    struct lower_ctx lf = { .tex_fmt = key->fs_tex, .tex_swz = key->fs_swz, .smp = key->fs_smp, .ubo = true, .unbound_zero = true,
                            .units = v->units, .nunits = &v->nunits, .tex32 = &v->tex32,
                            .mip_used = &v->mip_used, .mip_slot_base = 0,
-                           .tmu_forbidden_mask = key->raster_fragment_mask,
+                           .tmu_forbidden_mask = key->raster_fragment_mask | p->fs.tex_write_mask,
+                           .tex_written = p->fs.tex_write_mask,
                            .tex_mem_base = RP_UBO_FS_TEX,
                            .tex_param_base = MFCS_MAX_TEXTURES, .err = err, .err_size = err_size };
    NIR_PASS(_, fs, nir_shader_instructions_pass, lower_instr, nir_metadata_none, &lf);
@@ -6692,6 +6721,8 @@ rp_compile_variant(struct mfrp_pipeline *p, struct rp_variant *v)
    }
    fs->info.num_textures = 0;
    fs->info.num_images = 0;
+   /* Mesa's compiler rejects hidden pixels before the shader only if this is 0. Else they would lose their writes. */
+   fs->info.num_ssbos = p->fs.read_only ? 0 : RP_NUM_UBOS;
    nir_validate_shader(fs, "mfrp fs");
 
    if (p->fs.info.writes_stencil)
@@ -7609,6 +7640,8 @@ struct rp_chunk {
 struct mfrp_pass {
    struct mfrp_output output;
    bool writes_memory;             /* a draw used a pipeline that stores to buffers or textures */
+   uint32_t *written;              /* the handles of the textures that draws wrote */
+   uint32_t nwritten;
    struct mfrp_ticket *ticket;
    struct mf_submit_cl submitted;
    uint64_t receipt;               /* 0 while a shared pass waits in the compositor's job */
@@ -8513,6 +8546,7 @@ rp_pass_free_locked(struct mfrp_pass *ps)
       n = c->next;
       free(c);
    }
+   free(ps->written);
    free(ps);
 }
 
@@ -9369,6 +9403,21 @@ mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p)
 }
 
 int
+mfrp_pipeline_fragment_writes(struct mfrp_pipeline *p)
+{
+   /* Only the translation tells. If it fails, the draw reports that. */
+   char err[256];
+   return rp_ensure_translated(p, err, sizeof(err)) && !p->fs.read_only;
+}
+
+uint32_t
+mfrp_pipeline_written_textures(struct mfrp_pipeline *p)
+{
+   char err[256];
+   return rp_ensure_translated(p, err, sizeof(err)) ? p->fs.tex_write_mask : 0;
+}
+
+int
 mfrp_pass_writes_memory(const struct mfrp_pass *ps)
 {
    return ps->writes_memory;
@@ -9404,6 +9453,12 @@ rp_stage_key(const struct mfrp_pipeline *p, const struct rp_stage *st, const str
       const struct fmt_desc *f = fmt_lookup(bt->pixel_format);
       if (!f) {
          snprintf(err, err_size, "%s: %s texture %u pixel format %u is not supported", p->name, what, t,
+                  bt->pixel_format);
+         return 0;
+      }
+      if ((st->tex_write_mask & (1u << t)) && (fmt_is_compressed(f) || fmt_is_subsampled(f))) {
+         /* as on Metal */
+         snprintf(err, err_size, "%s: %s texture %u pixel format %u cannot be written", p->name, what, t,
                   bt->pixel_format);
          return 0;
       }
@@ -9502,8 +9557,9 @@ rp_bind_stage(struct mfrp_pass *ps, const struct mfrp_pipeline *p, const struct 
       /* Sampled textures are read-only. Keep the known producer state
        * when the same BO becomes a TFU source later in the pass.
        * Any CPU-dirty alias still overrides no_sync in rp_wrap_ex. */
-      ubos[tex_base + t] = rp_wrap_ex(ps, bt->handle, bt->va, tex_byte_span(bt),
-                                     bt->gpu_clean != 0, true, bt->owned_bo && st->read_only);
+      const bool written = st->tex_write_mask & (1u << t);
+      ubos[tex_base + t] = rp_wrap_ex(ps, bt->handle, bt->va, tex_byte_span(bt), bt->gpu_clean != 0,
+                                     !written || bt->no_post_sync, bt->owned_bo && st->read_only);
       if (ubos[tex_base + t] && tex_base == RP_UBO_VS_TEX) ubos[tex_base + t]->binning = true;
       if (ubos[tex_base + t] && bt->surface_id) ubos[tex_base + t]->surface_id = bt->surface_id;
       offs[tex_base + t] = bt->offset;
@@ -9885,6 +9941,33 @@ mfrp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct m
    return 1;
 }
 
+static bool
+rp_wrote_texture(const struct mfrp_pass *ps, uint32_t handle)
+{
+   for (uint32_t i = 0; i < ps->nwritten; i++)
+      if (ps->written[i] == handle)
+         return true;
+   return false;
+}
+
+/* The draw writes these textures: drop the tiled copies of their old contents. */
+static bool
+rp_note_written_locked(struct mfrp_pass *ps, const struct mfrp_pipeline *p, const struct mfrp_draw_state *st)
+{
+   u_foreach_bit(t, p->fs.tex_write_mask & BITFIELD_MASK(MFCS_MAX_TEXTURES)) {
+      const struct mfcs_texture *bt = &st->fs.textures[t];
+      if (!bt->handle || rp_wrote_texture(ps, bt->handle))
+         continue;
+      uint32_t *more = realloc(ps->written, (ps->nwritten + 1) * sizeof(*more));
+      if (!more)
+         return false;
+      ps->written = more;
+      ps->written[ps->nwritten++] = bt->handle;
+      shadow_cache_invalidate_locked(bt->handle, bt->surface_id);
+   }
+   return true;
+}
+
 static int
 rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err, size_t err_size)
 {
@@ -10235,6 +10318,7 @@ rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfr
       }
       struct mfcs_texture bt_eff = *bt;
       if (!p->fs.read_only) bt_eff.owned_bo = 0;
+      if (rp_wrote_texture(ps, bt->handle)) bt_eff.gen = 0;   /* a copy kept from before the write is out of date */
       if (un->smp != 0xff && (!sk || sk->mip == 0) && bt_eff.levels > 1)
          bt_eff.levels = 1;
       tb->surface = rp_shadow(ps, &bt_eff, mf, err, err_size);
@@ -10261,6 +10345,10 @@ rp_draw(struct mfrp_pass *ps, const struct mfrp_draw_state *st, const struct mfr
    }
    if (!p->vs.read_only || !p->fs.read_only)
       ps->writes_memory = true;
+   if (p->fs.tex_write_mask && !rp_note_written_locked(ps, p, st)) {
+      snprintf(err, err_size, "out of memory");
+      goto out_free;
+   }
    if (p->qc_fixed_position && ps->job.draw_count <= ARRAY_SIZE(ps->qc) && ps->njobs == 1 &&
        (dr->primitive == 3 || dr->primitive == 4) && !dr->vertex_start && !dr->base_vertex &&
        !dr->base_instance && dr->instance_count == 1 && dr->vertex_count >= 3 && dr->vertex_count <= 192 &&

@@ -10,8 +10,8 @@
  * WindowServer takes the requests from here (graphics/metal/renderer/scaler.h), draws them and reports back. As with
  * Apple's fences, a swap that shows such a picture waits until it is there.
  *
- * Left out with an add-on, whose monitors have no HDR modes: without a scaler, QuartzCore copies every mirrored
- * picture on the GPU itself. */
+ * It is there with an add-on too, as it is on every Mac: a virtual display, such as one for AirPlay, copies with nothing
+ * else. It then says nothing of HDR, because an add-on's monitors have no HDR modes. */
 #include "scaler_service.hpp"
 
 #include "display_bcm2712.hpp"
@@ -221,7 +221,7 @@ bool prepare_classes() noexcept {
 
 }  // namespace
 
-void publish(IOService *resources) noexcept {
+void publish(IOService *resources, bool hdr) noexcept {
     lock = kpi_IOLockAlloc();
     if (!lock || !prepare_classes()) {
         klog("[pectin:scaler] no scaler for mirrored displays\n");
@@ -231,7 +231,7 @@ void publish(IOService *resources) noexcept {
     if (!node || !kpi_IOService_init(node, nullptr)) return;
     kpi_IORegistryEntry_setName(node, "AppleM2ScalerParavirtDriver", nullptr);
     if (OSDictionary *can = kpi_OSDictionary_withCapacity(3u)) {
-        kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(true));
+        kpi_OSDictionary_setObject(can, "IOSurfaceAcceleratorCapabilitiesHDR", kpi_OSBoolean_withBoolean(hdr));
         /* As on a Mac with M5. Without them QuartzCore enlarges at most 4 times, and a 4K monitor that mirrors a
          * display of less than 960x540 gets no picture at all. */
         if (OSObject *times = kpi_OSNumber_withNumber(8u, 32u)) {

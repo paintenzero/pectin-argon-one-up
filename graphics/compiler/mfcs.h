@@ -197,9 +197,10 @@ int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind,
  * A pipeline is created from the vertex and fragment functions' AIR (Apple's
  * front end has already specialised their function constants) and the
  * descriptor state; a variant is compiled per texture-format / sampler
- * combination and cached. Buffers are read as UBOs (TMU loads), textures as
- * raw memory like in compute kernels, render targets go through the tile
- * buffer (TLB) with framebuffer fetch, hardware blending and stencil.
+ * combination and cached. Buffers are read as UBOs (TMU loads), or are SSBOs
+ * in a function that writes to one, textures are raw memory like in compute
+ * kernels, render targets go through the tile buffer (TLB) with framebuffer
+ * fetch, hardware blending and stencil.
  *
  * A pass records draws into one V3D render job and runs it (synchronously)
  * at mfrp_pass_end.
@@ -532,6 +533,8 @@ int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, u
 /* Whether a draw so far used a pipeline that stores to memory other than the attachments. */
 int mfrp_pass_writes_memory(const struct mfrp_pass *pass);
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);   /* its shaders store to buffers or textures */
+int mfrp_pipeline_fragment_writes(struct mfrp_pipeline *p);
+uint32_t mfrp_pipeline_written_textures(struct mfrp_pipeline *p);   /* the slots its fragment function writes */
 void mfrp_pass_abort(struct mfrp_pass *pass);
 /* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's
  * attribute records. */

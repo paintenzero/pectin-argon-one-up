@@ -145,6 +145,15 @@ Drives prepared before Pectin kept NVRAM need the file once. Mount BOOT as descr
 python3 platform/device-tree/nvram.py /Volumes/BOOT/nvram.bin
 ```
 
+Drives prepared before About This Mac showed the Pi need the pictures once. Run this from the repository root on the Pi, then reopen About This Mac. The last command is for the signed-in account, so run it without `sudo`.
+
+```sh
+types=/System/Library/CoreServices/CoreTypes.bundle
+sudo ditto platform/PectinTypes.bundle $types/Contents/Library/PectinTypes.bundle
+sudo chown -R root:wheel $types/Contents/Library/PectinTypes.bundle
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f $types
+```
+
 ### Maintaining the boot volume
 
 macOS normally leaves the Pi’s FAT32 `BOOT` partition unmounted. It may be hidden in Finder.
@@ -305,6 +314,7 @@ macOS loads no kernel extensions here, so a driver for external PCIe hardware wo
 - **Desktop.** WindowServer’s Metal driver asks `/Library/GPUBundles/AddonDesktop.bundle` for a device first, if that bundle is installed.
 - **Apps.** Other programs’ Metal driver asks the same bundle if `/Library/GPUBundles/addon-apps` exists. The add-on keeps that list of the programs it draws, and declines for all others, which then use the Pi’s GPU.
 - **Display sharing.** An add-on can read the primary output’s picture and cursor, for example to show the desktop on another card. It can also draw into the hidden one of the two screen buffers and flip to it. Only one client can flip at a time, WindowServer or an add-on, and it keeps the buffers until it releases them. An add-on never waits. While an add-on reads the primary output, macOS keeps drawing it without a monitor, at 1920 × 1080 when none was plugged in at startup. An add-on can also pass on the EDID of the monitor on its card, and the desktop then takes that size. A monitor plugged in later takes over. The desktop goes away about 30 seconds after the add-on stops reading. A card with two monitors can have a second display as well, without anything in the Pi’s second HDMI port. It exists while the add-on has a monitor for it. When the add-on says that a monitor was unplugged, that display goes away after about 3 seconds, and the other one stays.
+- **Mirroring.** If the Pi’s GPU draws the desktop, mirrored displays work as they do without an add-on. If the add-on’s card draws it, the pictures may be in the card’s memory only, so the card copies them. Two limits remain then: a virtual display that mirrors another one, such as for AirPlay, stays empty, and WindowServer crashes when two mirrored displays swap roles. This case was only simulated, not tested with a card.
 
 Loading a driver from a separate file on BOOT was the alternative. It needs memory, mappings and a loader before the root volume is available. The slot limits an add-on to 64 KiB. A new `kernel_2712.img` has an empty slot, so install the add-on again after each update.
 

@@ -9144,6 +9144,9 @@ static int gPectinPresentSeq = 0;
     struct rv_used_set _used;
     PectinV3DBuffer *_bufs[2][MFCS_MAX_BUFFERS];   /* the bound buffers (kept by rvKeep:) */
     PectinV3DTexture *_blockTexs[2][MFCS_MAX_TEXTURES];   /* bound with their blocks (kept by rvKeep:), see rvTexels */
+    PectinV3DTexture *_fragTexs[MFCS_MAX_TEXTURES];   /* the fragment function's textures (kept by rvKeep:) */
+    PectinV3DTexture **_wrote;   /* what the pass's fragment functions wrote (kept by rvKeep:) */
+    NSUInteger _nwrote;
     PectinV3DTexture *_colorTexs[MFRP_MAX_RTS];
     PectinV3DTexture *_zsTexs[2];
     PectinV3DTexture *_resolveTexs[MFRP_MAX_RTS];   /* 4x: the resolve textures (kept by rvKeep:) */
@@ -9549,6 +9552,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     }
     _st.viewport[2] = _rtW; _st.viewport[3] = _rtH; _st.viewport[5] = 1.0;
     _tilePso = nil;   /* (kept by rvKeep:) */
+    memset(_fragTexs, 0, sizeof(_fragTexs));
     if (_tileCE) { [_tileCE release]; _tileCE = nil; }
 }
 - (void)dealloc {
@@ -9557,6 +9561,7 @@ PECTIN_APP_FALLBACK("render command encoder")
     for (int s = 0; s < 2; ++s)
         for (int i = 0; i < MFCS_MAX_BUFFERS; ++i) free(_bytes[s][i]);
     for (NSUInteger i = 0; i < _nkeep; ++i) [_keep[i] release];
+    free(_wrote);
     free(_keep);
     rv_used_free(&_used);
     rv_mirror_free(&_mir);
@@ -9708,6 +9713,7 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
     if (idx >= MFCS_MAX_TEXTURES) return;
     if (t) [self rvKeep:t];
     rv_app_shader_tex(&rv_stage(self, s)->textures[idx], t, &_mir);
+    if (s) _fragTexs[idx] = t && pectin_is_cls(t, "PectinV3DTexture") ? t : nil;
     const BOOL blocks = t && pectin_is_cls(t, "PectinV3DTexture") && pectin_texel_format(((PectinV3DTexture *)t)->_pixelFormat);
     _blockTexs[s][idx] = blocks ? t : nil;
     _blocks[s] = (_blocks[s] & ~(1u << idx)) | (uint32_t)blocks << idx;
@@ -9826,14 +9832,12 @@ static struct mfrp_stage_bindings *rv_stage(PectinV3DAppRenderEncoder *e, int s)
 - (void)useHeaps:(const id *)h count:(NSUInteger)c stages:(NSUInteger)st {
     (void)st; for (NSUInteger i = 0; h && i < c; ++i) [self rvUse:h[i]];
 }
-/* Render pass barriers. What a pass's functions write here is its attachments
- * (fragment and tile stages): vertex and fragment functions' buffer stores and texture writes are
- * refused when the pipeline is made. A barrier after the fragment or tile stage over textures or
+/* Render pass barriers. A barrier after the fragment or tile stage over textures or
  * render targets - a later draw reads an attachment as a texture; the deprecated -textureBarrier -
  * needs those writes in memory, while V3D keeps a job's attachments in the tile buffer until the job
  * ends: the pass's job ends there and the pass goes on in a new job that loads them
- * (mfrp_pass_barrier). Barriers after the vertex, object or mesh stage, or over buffers only, order
- * writes these stages cannot make here: nothing to do. (Apple's GPUs have no fragment-stage barriers
+ * (mfrp_pass_barrier). The same goes for buffers once a draw of the pass has written to memory. Before that, a
+ * barrier over buffers has nothing to order. (Apple's GPUs have no fragment-stage barriers
  * at all; Metal's validation layer refuses them on the host Mac.) */
 enum { RV_SCOPE_BUFFERS = 1, RV_SCOPE_TEXTURES = 2, RV_SCOPE_RTS = 4 };
 enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
@@ -9848,13 +9852,17 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
 }
 - (void)textureBarrier { [self rvBarrier:"textureBarrier"]; }
 - (void)memoryBarrierWithScope:(NSUInteger)s afterStages:(NSUInteger)a beforeStages:(NSUInteger)b {
-    if ((s & (RV_SCOPE_TEXTURES | RV_SCOPE_RTS)) && (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) && b)
+    if (((s & (RV_SCOPE_TEXTURES | RV_SCOPE_RTS)) && (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) && b) ||
+        ((s & RV_SCOPE_BUFFERS) && a && b && _pass && mfrp_pass_writes_memory(_pass)))
         [self rvBarrier:"memoryBarrierWithScope:afterStages:beforeStages:"];
 }
 - (void)memoryBarrierWithResources:(const id *)r count:(NSUInteger)c afterStages:(NSUInteger)a beforeStages:(NSUInteger)b {
-    if (!(a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) || !b) return;
+    if (!a || !b) return;
+    const BOOL textures = (a & (RV_STAGE_FRAGMENT | RV_STAGE_TILE)) != 0;
+    const BOOL buffers = _pass && mfrp_pass_writes_memory(_pass);
     for (NSUInteger i = 0; r && i < c; ++i)
-        if (r[i] && pectin_is_cls(r[i], "PectinV3DTexture")) {
+        if (r[i] && ((textures && pectin_is_cls(r[i], "PectinV3DTexture")) ||
+                     (buffers && pectin_is_cls(r[i], "PectinV3DBuffer")))) {
             [self rvBarrier:"memoryBarrierWithResources:count:afterStages:beforeStages:"];
             return;
         }
@@ -9913,8 +9921,9 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     [self rvFail:m];
 }
 /* ---- draws ---- */
-/* The draw state, or a copy with the textures and samplers that the functions read from argument buffers. */
-- (const struct mfrp_draw_state *)rvArgumentResources:(struct mfrp_draw_state *)copy {
+/* The draw state, or a copy with the textures and samplers that the functions read from argument buffers. 'frag'
+ * gets the fragment function's textures. */
+- (const struct mfrp_draw_state *)rvArgumentResources:(struct mfrp_draw_state *)copy textures:(PectinV3DTexture **)frag {
     const struct mfrp_draw_state *st = &_st;
     struct mfcs_arg_resource r;
     for (int s = 0; s < 2; ++s) {
@@ -9926,6 +9935,7 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
             if (r.sampler) { rv_arg_sampler(&b->samplers[r.slot], word); continue; }
             PectinV3DTexture *t = retain_texture(word);
             if (t) [self rvKeep:t];
+            if (s) frag[r.slot] = t;
             PectinV3DTexture *read = t;
             if (t && pectin_texel_format(t->_pixelFormat) &&
                 rv_needs_texels(t, mfrp_pipeline_unsampled_textures(_st.pipeline, s) & (1u << r.slot))) {
@@ -9957,8 +9967,37 @@ enum { RV_STAGE_FRAGMENT = 2, RV_STAGE_TILE = 4 };
     }
     char err[360];
     struct mfrp_draw_state args;
-    if (!mfrp_draw(_pass, [self rvArgumentResources:&args], dr, err, sizeof(err))) { [self rvFail:err]; return; }
+    PectinV3DTexture *frag[MFCS_MAX_TEXTURES];
+    memcpy(frag, _fragTexs, sizeof(frag));
+    if (!mfrp_draw(_pass, [self rvArgumentResources:&args textures:frag], dr, err, sizeof(err))) { [self rvFail:err]; return; }
+    if (mfrp_pass_writes_memory(_pass)) [self rvNoteWritten:frag];
     ++_draws;
+}
+- (void)rvNoteWritten:(PectinV3DTexture **)frag {
+    for (uint32_t left = mfrp_pipeline_written_textures(_st.pipeline); left; left &= left - 1) {
+        PectinV3DTexture *t = frag[__builtin_ctz(left)];
+        NSUInteger i = 0;
+        while (i < _nwrote && _wrote[i] != t) ++i;
+        if (!t || i < _nwrote) continue;
+        PectinV3DTexture **more = realloc(_wrote, (_nwrote + 1) * sizeof(*more));
+        if (!more) { [self rvFail:"out of memory"]; return; }
+        _wrote = more;
+        _wrote[_nwrote++] = t;
+    }
+}
+/* The pass has run: its fragment functions' textures have new contents. */
+- (void)rvPublishWritten {
+    for (NSUInteger i = 0; i < _nwrote; ++i) {
+        PectinV3DTexture *t = _wrote[i];
+        if (rv_tex_root(t)->_boHandle) rv_tex_mark_gpu_wrote(t, rv_tex_syncs_late(t));
+        else rv_tex_mark_cpu_wrote(t);   /* from its mirror */
+    }
+    /* the pass can go on after a tile function, with the same bindings */
+    for (NSUInteger w = 0; w < _nwrote; ++w)
+        for (int i = 0; i < MFCS_MAX_TEXTURES; ++i)
+            if (_fragTexs[i] && !_fragTexs[i]->_parentBuf && rv_tex_root(_fragTexs[i]) == rv_tex_root(_wrote[w]))
+                _st.fs.textures[i].gen = rv_tex_gen(_fragTexs[i]);
+    _nwrote = 0;
 }
 - (void)drawPrimitives:(NSUInteger)pt vertexStart:(NSUInteger)vs vertexCount:(NSUInteger)vc
          instanceCount:(NSUInteger)ic baseInstance:(NSUInteger)bi {
@@ -10189,6 +10228,7 @@ RV_TILE_SETTERS
         // stores only the attachments changed, so leave the other mirrors alone.
         if (writes) {
             rv_mirror_writeback(&_mir);
+            [self rvPublishWritten];
         } else {
             for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
                 if (_pd.color[i].store) rv_attachment_writeback(_colorTexs[i]);
@@ -12173,11 +12213,12 @@ static void rv_scale_signal(const PectinScalerEvent *e) {
     if (event && [event signaledValue] < e->signal) [event setSignaledValue:e->signal];
     [event release];
 }
+/* No device: an add-on's card draws the desktop, and the pictures may be in its memory only. Nothing is copied then. */
 static kern_return_t rv_scale_request(void *device, const PectinScalerRequest *r) {
     kern_return_t kr = (kern_return_t)0xe00002c7;   /* kIOReturnUnsupported */
     const uint64_t start = rv_uptime_ns();
     void *from = IOSurfaceLookup(r->source), *to = IOSurfaceLookup(r->destination);
-    if (from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
+    if (device && from && to && !(r->options & PECTIN_SCALER_ROTATE)) {
         @autoreleasepool {
             if (IOSurfaceLock(from, 1u, NULL) == KERN_SUCCESS) {
                 if (IOSurfaceLock(to, 0u, NULL) == KERN_SUCCESS) {
@@ -12207,6 +12248,11 @@ static void *rv_scale_main(void *device) {
     PECTIN_PRESENT_LOG("no scaler for mirrored displays: 0x%x", (unsigned)kr);
     (void)kr;
     return NULL;
+}
+static void rv_scale_start(PectinV3DDevice *device) {
+    static int started;
+    if (!__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) &&
+        !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [device retain])) [device release];
 }
 
 /* Persistent non-owning texture wrappers around the two kernel HVS scanout buffers
@@ -13081,6 +13127,22 @@ static void rv_scale_on_gpu(void) {
     setOption(forced, 1);
 }
 
+/* Mirrored displays while an add-on's card draws the desktop: the Pi's GPU cannot see the pictures in the card's memory,
+ * so QuartzCore has the card copy them. It does so only if it also scales the picture itself. A virtual display that
+ * mirrors another one copies with the scaler alone. It stays empty, but without a scaler it would stop WindowServer. */
+static void rv_mirror_on_card(void) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned copies = 183, scales = 195;
+    const char *a = option ? option(copies) : NULL, *b = option ? option(scales) : NULL;
+    if (!setOption || !a || strcmp(a, "CA_FORCE_COPY_SURFACE_GPU") || !b || strcmp(b, "CA_DISABLE_DISPLAY_SCALING")) {
+        pectin_public_log("QuartzCore has no setting for mirroring on the card");
+        return;
+    }
+    setOption(copies, 1);
+    setOption(scales, 1);
+}
+
 #include "window_surface.h"
 @implementation PectinV3DDevice
 PECTIN_RESOLVE_FALLBACK
@@ -13092,7 +13154,11 @@ PECTIN_RESOLVE_FALLBACK
     if (prog && strcmp(prog, "WindowServer") == 0) {
         if (getenv("PECTIN_NO_METAL_WS")) { return nil; }
         id addon = rv_addon_device(ADDON_DESKTOP_SYMBOL, port);
-        if (addon) return addon;
+        if (addon) {
+            rv_mirror_on_card();
+            rv_scale_start(nil);
+            return addon;
+        }
         gDev.isWindowServer = 1;
         gIsWindowServer = 1;
         /* One pipeline compile can use three cores. Leave time for WindowServer to render. */
@@ -13146,11 +13212,7 @@ PECTIN_RESOLVE_FALLBACK
             if (IOServiceOpen(port, mach_task_self(), 0, &gDev.waitConn) != KERN_SUCCESS) gDev.waitConn = 0;   /* tint.h */
         }
     }
-    if (gDev.isWindowServer && gDev.hwCtx.initialized) {
-        static int scaling;
-        if (!__atomic_exchange_n(&scaling, 1, __ATOMIC_ACQ_REL) &&
-            !mf_thread_start("pectin.graphics.scaler", rv_scale_main, [self retain])) [self release];
-    }
+    if (gDev.isWindowServer && gDev.hwCtx.initialized) rv_scale_start(self);
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         pectin_refresh_display(&gDisplay, gDev.conn) == PectinDisplayReplaced) {
         PECTIN_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%x", gDisplay.mode.width,
@@ -14671,6 +14733,10 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
     const int ready = (w->needsShader || dynamicShader) ? 1 : mfrp_draw_ready(&st, err, sizeof(err));
     if (ready < 0) { rv_mirror_free(&mir); rv_ws_air_decline(pso, err); return NO; }
     if (ready == 0) { rv_mirror_free(&mir); rv_ws_air_compiling(pso); return NO; }
+    /* nothing here copies writes back to memory that the GPU has a mirror of */
+    if (mfrp_pipeline_fragment_writes(st.pipeline)) {
+        rv_mirror_free(&mir); rv_ws_air_decline(pso, "the fragment function writes to memory"); return NO;
+    }
     /* The compositor's draws run before this pass (this target, the textures it samples). Wait for them
      * only if the CPU has to read or sync the memory. The wait by buffer handle does not cover an
      * IOSurface that was drawn under another handle. */

@@ -725,10 +725,10 @@ IOService *publish_accelerator() noexcept {
     describe_gpu(svc, gpu);
     auto *resources = kpi_IOService_getResourceService();
     if (!resources) return nullptr;
-    // The display driver decides whether this panel offers HDR modes. It
-    // publishes the scaler once both boot monitors are known (ONE UP panels
-    // stay without one, as before).
-    if (!pectin_addon_slot.entry) __atomic_store_n(&pending_hdr_parent, resources, __ATOMIC_RELEASE);
+    // Add-on displays need a scaler for mirror copies but do not offer HDR.
+    // Otherwise wait for the display driver to exclude the ONE UP panel.
+    if (pectin_addon_slot.entry) scaler::publish(resources, false);
+    else __atomic_store_n(&pending_hdr_parent, resources, __ATOMIC_RELEASE);
     auto *parent = hasNode ? profiler_parent(resources, gpu.total_qpus) : resources;
     if (!kpi_IOService_attach(svc, parent)) return nullptr;
     if (!kpi_IOService_start(svc, parent)) klog("[pectin:gpu] registry node start returned false\n");
@@ -771,7 +771,7 @@ bool register_service() noexcept {
 // Wait for the display driver to check both boot monitors before publishing.
 void publish_hdr_capability() noexcept {
     if (auto *parent = __atomic_exchange_n(&pending_hdr_parent, nullptr, __ATOMIC_ACQ_REL))
-        scaler::publish(parent);
+        scaler::publish(parent, true);
 }
 
 #if PECTIN_EL2_DIAGNOSTICS
