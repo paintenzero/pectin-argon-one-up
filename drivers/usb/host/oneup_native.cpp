@@ -141,7 +141,7 @@ bool publish() noexcept {
     return kpi_IOService_attach(device, resources) && kpi_IOHIDDevice_start(device, resources);
 }
 
-Sample receive(uint64_t deadline) noexcept {
+Sample receive(uint64_t deadline, bool &timer) noexcept {
     kpi_IOLockLock(g.lock);
     while (!g.queue.count) {
         if (!deadline) {
@@ -150,6 +150,7 @@ Sample receive(uint64_t deadline) noexcept {
             const uint64_t now = now_usec();
             if (now >= deadline) {
                 kpi_IOLockUnlock(g.lock);
+                timer = true;
                 return {now, {}};
             }
             uint64_t until = 0;
@@ -171,9 +172,13 @@ void worker(void *) noexcept {
     __atomic_store_n(&g.started, true, __ATOMIC_RELEASE);
     klog("[pectin:oneup] registered %s\n", class_name);
     Stream stream{};
+#if PECTIN_ONEUP_IMMEDIATE_DRAG
+    stream.immediate_drag = true;
+#endif
     bool delivered = false;
     for (;;) {
-        const auto item = receive(stream.deadline);
+        bool timer = false;
+        const auto item = receive(stream.deadline, timer);
         if (kpi_IOPMRootDomainGetWillShutdown()) break;
         IOReturn result = kIOReturnSuccess;
         stream.accept(item, [&](const Report &report) {
@@ -186,7 +191,7 @@ void worker(void *) noexcept {
                 delivered = true;
                 kpi_IORegistryEntry_setPropBool(g.device, "OneUpReportDelivered", true);
             }
-        });
+        }, timer);
         if (result != kIOReturnSuccess) {
             kpi_IORegistryEntry_setPropU64(g.device, "OneUpHIDError", uint32_t(result), 32);
             break;

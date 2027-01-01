@@ -164,11 +164,19 @@ struct Tracker {
         if (!active && previous.count) {
             // End a complete gesture even if the physical pad falls silent
             // immediately after its last lift. No polling or synthetic taps.
-            report.start(timestamp(us + 1000), false, false);
+            // Match the reference simulator: repeat the Stop report at +10 ms,
+            // send the inactive record with that same timestamp, then an empty
+            // report at +20 ms.
+            const uint32_t ms_repeat = timestamp(us + 10000);
+            report.start(ms_repeat, false, false);
+            for (unsigned i = 0; i < previous.count; ++i)
+                report.add(previous.fingers[i], serial[i], Report::end);
+            emit(report);
+            report.start(ms_repeat, false, false);
             for (unsigned i = 0; i < previous.count; ++i)
                 report.add(previous.fingers[i], serial[i], Report::inactive);
             emit(report);
-            report.start(timestamp(us + 2000), false, false);
+            report.start(timestamp(us + 20000), false, false);
             emit(report);
         }
         previous = scan;

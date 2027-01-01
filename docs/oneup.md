@@ -21,6 +21,12 @@ The [hardware-tested revision](https://github.com/paintenzero/pectin-argon-one-u
 
 The Apple profile advertises Force Touch. This pad only reports a mechanical switch. Pressure-sensitive clicks and haptic feedback are unavailable even if those controls appear. Earlier Pectin builds on this laptop encountered a sleep hang and restart timeouts. Save work before testing sleep or shutdown.
 
+### Optional immediate-release tap drag (experimental)
+
+Build the ONE UP kernel with `PECTIN_ONEUP_IMMEDIATE_DRAG=1`. Keep **Tap to click** on but turn **Use trackpad for dragging** off under Accessibility → Pointer Control → Trackpad Options. Otherwise two recognizers compete. The driver option applies to the built-in pad for all users, including when Tap to click is off. To undo, select the previous kernel and restore the macOS dragging preference.
+
+On 26B131, native tap dragging held the button for about half a second after lift, allowing another stroke to continue the drag. The [replacement](../drivers/usb/host/oneup_drag.hpp) treats a short single tap (24–180 ms, within about 1 mm) and a nearby second contact within 220 ms as a candidate. The first tap is held for up to 220 ms awaiting the next contact. A stationary second tap releases both taps to the native classifier on lift. Moving more than about 1 mm or holding the second contact longer than 180 ms discards the first tap and asserts the switch until lift. This avoids counting the drag press as a double-click. Small initial motions are buffered, which may affect fine pointing. There is no repositioning grace period. A physical click takes precedence. Ordinary taps still reach macOS, so check for unintended first-click selection or double-click actions as well as dragging. Verify with a window title bar and a Finder item, immediately moving again after lift. Also check double-tap, physical drag, two-finger scroll and pinch.
+
 ## How input reaches macOS
 
 The built-in keyboard and trackpad use a hub on the CM5 DWC2 controller. Small interrupt endpoints need buffers addressable below 4 GiB even when HID drivers load late on a 16 GB CM5. [InterruptMemory](../drivers/usb/host/interrupt_memory.hpp) reserves sixteen independent slots in one 4 KiB DMA page. Larger transfers and an exhausted pool use the existing allocator.

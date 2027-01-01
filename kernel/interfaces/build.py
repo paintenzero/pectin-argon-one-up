@@ -363,6 +363,7 @@ def main() -> None:
     cflags = [
         "clang++",
         f"-DPECTIN_EL2_DIAGNOSTICS={diagnostics}",
+        f"-DPECTIN_ONEUP_IMMEDIATE_DRAG={int(os.environ.get('PECTIN_ONEUP_IMMEDIATE_DRAG') == '1')}",
         "--target=aarch64-none-elf",
         "-std=c++20",
         "-ffreestanding", "-nostdinc++",

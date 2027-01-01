@@ -92,10 +92,10 @@ void gestures() {
     assert(slot(out[2], 1) == slot(out[0]) && !out[2].data[1]);
     assert(coord(little(out[2].data + 21)) == 0 && coord(little(out[2].data + 21) >> 13) == 0);
     accept(sample(1, 15, 854, 544, 93, 2, false, 41000));
-    assert(out.size() == 6 && phase(out[3]) == 7 && phase(out[4]) == 0 && out[5].size == 12);
-    assert(out[5].data[7] == 2 && !s.deadline && !s.tracker.down());
+    assert(out.size() == 7 && phase(out[3]) == 7 && phase(out[4]) == 7 && phase(out[5]) == 0 && out[6].size == 12);
+    assert(out[6].data[7] == 2 && !s.deadline && !s.tracker.down());
     accept({42000, {}});
-    assert(out.size() == 6);
+    assert(out.size() == 7);
     accept(sample(0, 0, 0, 0, 94, 0, true, 50000));
     assert(out.back().size == 12 && out.back().data[1] && s.deadline);
     accept({s.deadline, {}});
@@ -109,6 +109,109 @@ void gestures() {
     assert(phase(out.back()) == 3 && out[out.size() - 2].size == 12);
     accept({until + 1, {}});
     assert(!s.deadline && !s.tracker.down() && !s.decoder.left);
+}
+
+void tap_drag() {
+    Stream s{};
+    std::vector<Report> out;
+    auto submit = [&](Sample item) {
+        s.accept(item, [&](const Report &r) { verify(r); out.push_back(r); });
+    };
+    auto finger = [&](unsigned ms, unsigned x, unsigned flags = 3, bool button = false) {
+        submit(sample(1, 0, x, 330, 0, flags, button, ms * 1000ull));
+    };
+    auto start = [&](bool enabled = true) {
+        s = {};
+        s.immediate_drag = enabled;
+        out.clear();
+        finger(0, 843);
+        finger(120, 836);
+        finger(128, 836, 2);
+        finger(208, 832);
+        finger(216, 825);
+        for (const auto &r : out) assert(!r.data[1]);
+    };
+    // One uninterrupted stream: immediately repeat a drag at its drop point.
+    s.immediate_drag = true;
+    for (unsigned i = 0; i < 10; ++i) {
+        const unsigned t = 640 * i, x = i % 2 ? 900 : 800;
+        const auto before = out.size();
+        finger(t, x);
+        finger(t + 96, x, 2);
+        finger(t + 216, x);
+        assert(out.size() == before);
+        finger(t + 248, 850);
+        assert(out.size() == before + 2 && phase(out[before]) == Report::begin);
+        assert(out.back().data[1]);
+        finger(t + 480, 1700 - x);
+        assert(out.back().data[1]);
+        finger(t + 488, 1700 - x, 2);
+        assert(!s.tracker.down() && !out.back().data[1]);
+    }
+    start(false);
+    finger(224, 800);
+    assert(!out.back().data[1]);
+    start();
+    finger(224, 800);
+    assert(out.back().data[1] && !s.decoder.frame.click);
+    finger(232, 832); // returning to the origin doesn't drop the drag
+    assert(out.back().data[1]);
+    const auto release = out.size();
+    finger(240, 832, 2);
+    assert(out.size() == release + 4 && stamp(out[release]) == 240);
+    for (auto i = release; i < out.size(); ++i) assert(!out[i].data[1]);
+    finger(304, 832);
+    finger(312, 750);
+    assert(!out.back().data[1]);
+    start();
+    assert(out.empty());
+    finger(240, 825, 2); // double tap
+    assert(out.size() == 12 && phase(out[0]) == Report::begin && phase(out[6]) == Report::begin);
+    assert(stamp(out[2]) == 128 && stamp(out[8]) == 240);
+    for (const auto &r : out) assert(!r.data[1]);
+    start();
+    finger(224, 800);
+    submit({s.deadline, {}});
+    assert(!s.tracker.down() && !out.back().data[1]);
+    start();
+    finger(224, 800);
+    submit({225000, {}});
+    assert(!s.tracker.down() && !out.back().data[1]);
+    start();
+    finger(224, 800, 3, true);
+    assert(out.back().data[1]);
+    finger(232, 780);
+    assert(!out.back().data[1]);
+    start();
+    submit(sample(2, 0, 800, 330, 0, 3, false, 224000));
+    submit(sample(0, 1, 910, 330, 0, 3, false, 232000));
+    assert(!out.back().data[1]);
+    finger(240, 700);
+    assert(!out.back().data[1]);
+    start();
+    finger(224, 800, 1); // palm
+    finger(232, 740);
+    assert(out.empty());
+    for (bool timer : {false, true}) {
+        s = {};
+        s.immediate_drag = true;
+        out.clear();
+        finger(0, 800);
+        finger(88, 800, 2);
+        assert(out.empty() && s.deadline == 308000);
+        s.accept({s.deadline, {}}, [&](const Report &r) { verify(r); out.push_back(r); }, timer);
+        assert(out.size() == (timer ? 6u : 0u) && !s.deadline && !s.tracker.down());
+    }
+    for (int i = 0; i < 4; ++i) {
+        s = {};
+        s.immediate_drag = true;
+        finger(0, 800);
+        finger(64, i == 0 ? 730 : 800);
+        finger(i == 1 ? 224 : 80, 800, 2);
+        finger(i == 2 ? 320 : 288, i == 3 ? 1100 : 800);
+        finger(336, 725);
+        assert(!out.back().data[1]);
+    }
 }
 
 void all_contacts() {
@@ -190,6 +293,7 @@ void varied() {
 int main() {
     decode();
     gestures();
+    tap_drag();
     all_contacts();
     features();
     backlog();
